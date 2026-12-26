@@ -864,7 +864,17 @@ func TestCompleteStepValidationTable(t *testing.T) {
 	}{
 		{name: "空运行标识", mutate: func(input *CompleteStepInput) { input.RunID = "  " }, errContains: "运行标识和步骤标识不能为空"},
 		{name: "空步骤标识", mutate: func(input *CompleteStepInput) { input.StepID = "" }, errContains: "运行标识和步骤标识不能为空"},
-		{name: "非模拟回执", mutate: func(input *CompleteStepInput) { input.Receipt.Simulated = false }, errContains: "仅允许写入模拟回执"},
+		{name: "真实回执缺少工具名", mutate: func(input *CompleteStepInput) { input.Receipt.Simulated = false }, errContains: "真实回执必须携带工具名"},
+		{name: "真实回执状态无效", mutate: func(input *CompleteStepInput) {
+			input.Receipt.Simulated = false
+			input.Receipt.Tool = "nmap"
+			input.Receipt.Status = "崩溃"
+		}, errContains: "真实回执状态无效"},
+		{name: "真实回执哈希长度错误", mutate: func(input *CompleteStepInput) {
+			input.Receipt.Simulated = false
+			input.Receipt.Tool = "nmap"
+			input.Receipt.OutputHash = "abc"
+		}, errContains: "真实回执输出哈希必须为 64 位十六进制"},
 		{name: "空回执状态", mutate: func(input *CompleteStepInput) { input.Receipt.Status = "   " }, errContains: "回执状态长度必须在 1 到 32 个字符之间"},
 		{name: "回执状态超长", mutate: func(input *CompleteStepInput) { input.Receipt.Status = strings.Repeat("错", 33) }, errContains: "回执状态长度必须在 1 到 32 个字符之间"},
 		{name: "回执耗时为负", mutate: func(input *CompleteStepInput) { input.Receipt.ElapsedMS = -1 }, errContains: "回执耗时不能为负数"},
@@ -1199,4 +1209,102 @@ func TestStopActiveRunsAndKillSwitchInputs(t *testing.T) {
 			t.Fatalf("非全局终止后仍可创建运行：%v", err)
 		}
 	})
+}
+
+// TestServiceToolboxEventFlow 验证工具链三个台账事件的写入与聚合。
+func TestServiceToolboxEventFlow(t *testing.T) {
+	h := newTestHarness(t, harnessOptions{})
+	mustCreateRun(t, h, validCreateInput())
+	runID := "run-1"
+
+	err := h.svc.InventoriedToolbox(context.Background(), InventoriedToolboxInput{
+		RunID:         runID,
+		Tools:         []domain.ToolboxTool{{Name: "nmap", Path: "/usr/local/bin/nmap", Version: "Nmap 7.95"}, {Name: "rustscan", Path: "/opt/homebrew/bin/rustscan"}},
+		Missing:       []string{"naabu", "tlsx"},
+		Available:     []string{"port_scan_tcp", "cve_scan"},
+		Provisionable: []string{"xss_scan", "dir_brute"},
+	})
+	if err != nil {
+		t.Fatalf("写入盘点事件失败：%v", err)
+	}
+	err = h.svc.ProvisionedToolbox(context.Background(), ProvisionedToolboxInput{
+		RunID: runID, Tool: "dalfox", Method: "go",
+		Pkg:    "github.com/hahwul/dalfox/v2@latest",
+		Prefix: "data/runs/run-1/toolbin", Path: "data/runs/run-1/toolbin/dalfox",
+	})
+	if err != nil {
+		t.Fatalf("写入安装事件失败：%v", err)
+	}
+	err = h.svc.CleanedToolbox(context.Background(), CleanedToolboxInput{RunID: runID, Prefix: "data/runs/run-1/toolbin"})
+	if err != nil {
+		t.Fatalf("写入清理事件失败：%v", err)
+	}
+	// 重复清理应幂等忽略
+	err = h.svc.CleanedToolbox(context.Background(), CleanedToolboxInput{RunID: runID, Prefix: "data/runs/run-1/toolbin"})
+	if err != nil {
+		t.Fatalf("重复清理应忽略：%v", err)
+	}
+
+	run, err := h.svc.LoadRun(context.Background(), runID)
+	if err != nil {
+		t.Fatalf("读取运行失败：%v", err)
+	}
+	if run.Toolbox == nil {
+		t.Fatal("运行聚合缺少工具链台账")
+	}
+	if len(run.Toolbox.Tools) != 2 || run.Toolbox.Tools[0].Name != "nmap" {
+		t.Fatalf("盘点快照异常：%+v", run.Toolbox.Tools)
+	}
+	if len(run.Toolbox.Missing) != 2 || run.Toolbox.Missing[0] != "naabu" {
+		t.Fatalf("缺失列表异常：%+v", run.Toolbox.Missing)
+	}
+	if len(run.Toolbox.Provisions) != 1 || run.Toolbox.Provisions[0].Tool != "dalfox" {
+		t.Fatalf("安装台账异常：%+v", run.Toolbox.Provisions)
+	}
+	if !run.Toolbox.Cleaned || run.Toolbox.CleanedAt.IsZero() {
+		t.Fatalf("清理台账异常：%+v", run.Toolbox)
+	}
+
+	// 停止的运行拒绝新盘点
+	if _, err := h.svc.TriggerKillSwitch(context.Background(), runID); err != nil {
+		t.Fatalf("触发终止失败：%v", err)
+	}
+	err = h.svc.InventoriedToolbox(context.Background(), InventoriedToolboxInput{RunID: runID})
+	if err == nil || !strings.Contains(err.Error(), "运行已终止") {
+		t.Fatalf("预期已终止运行拒绝盘点，实际 %v", err)
+	}
+}
+
+// TestServiceCompleteStepRealReceipt 验证真实回执的写入与校验。
+func TestServiceCompleteStepRealReceipt(t *testing.T) {
+	h := newTestHarness(t, harnessOptions{})
+	mustCreateRun(t, h, validCreateInput())
+	step := mustPropose(t, h, validProposal("run-1"))
+	if got := mustApprove(t, h, "run-1", step.StepID); got.Status != domain.StepStatusApproved {
+		t.Fatalf("步骤未获批准：%+v", got)
+	}
+	receipt := domain.Receipt{
+		Status:          "ok",
+		ElapsedMS:       345,
+		Simulated:       false,
+		Tool:            "rustscan",
+		Capability:      "port_scan_tcp",
+		ExitCode:        0,
+		ArtifactPath:    "data/artifacts/run-1/step-1.out",
+		OutputHash:      strings.Repeat("ab", 32),
+		OutputBytes:     1234,
+		Provisioned:     true,
+		ProvisionMethod: "brew",
+	}
+	if err := h.svc.CompleteStep(context.Background(), CompleteStepInput{RunID: "run-1", StepID: step.StepID, Receipt: receipt}); err != nil {
+		t.Fatalf("写入真实回执失败：%v", err)
+	}
+	run, err := h.svc.LoadRun(context.Background(), "run-1")
+	if err != nil {
+		t.Fatalf("读取运行失败：%v", err)
+	}
+	got := run.Steps[step.StepID].Receipt
+	if got == nil || got.Tool != "rustscan" || got.Simulated || got.OutputHash != strings.Repeat("ab", 32) {
+		t.Fatalf("真实回执未完整保存：%+v", got)
+	}
 }

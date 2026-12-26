@@ -129,6 +129,7 @@ type harnessOptions struct {
 	store             eventstore.Store
 	startEngine       bool
 	serviceDefaults   func(*ServiceOptions)
+	engineOptions     func(*EngineOptions)
 	correlationWindow time.Duration
 	plannerScript     func(call int, input planner.PlanInput) ([]planner.Suggestion, error)
 	executorRespond   func(ctx context.Context, step runners.ApprovedStep, call int) (runners.Receipt, error)
@@ -172,7 +173,7 @@ func newTestHarness(t *testing.T, opts harnessOptions) *testHarness {
 	if window <= 0 {
 		window = 2 * time.Minute
 	}
-	engine := NewEngine(EngineOptions{
+	engineOpts := EngineOptions{
 		Service:           svc,
 		Bus:               eventBus,
 		Planner:           plannerStub,
@@ -180,7 +181,11 @@ func newTestHarness(t *testing.T, opts harnessOptions) *testHarness {
 		CorrelationWindow: window,
 		Now:               clock.Now,
 		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
-	})
+	}
+	if opts.engineOptions != nil {
+		opts.engineOptions(&engineOpts)
+	}
+	engine := NewEngine(engineOpts)
 	if opts.startEngine {
 		if err := engine.Start(context.Background()); err != nil {
 			t.Fatalf("启动引擎失败：%v", err)

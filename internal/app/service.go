@@ -24,6 +24,8 @@ type ServiceOptions struct {
 	NewID                    func(prefix string) string
 	DefaultMaxSteps          int
 	DefaultMaxStepsPerMinute int
+	// AllowedActions 为可提出的步骤动作集合；未提供时默认为三种声明式基线。
+	AllowedActions []string
 }
 
 type Service struct {
@@ -34,6 +36,7 @@ type Service struct {
 	gate                     *policy.Gate
 	defaultMaxSteps          int
 	defaultMaxStepsPerMinute int
+	allowedActions           map[string]bool
 	mu                       sync.Mutex
 	rootCtx                  context.Context
 	rootCancel               context.CancelFunc
@@ -59,6 +62,15 @@ func NewService(opts ServiceOptions) *Service {
 	if maxPerMinute <= 0 {
 		maxPerMinute = 5
 	}
+	allowed := map[string]bool{}
+	for _, action := range opts.AllowedActions {
+		allowed[action] = true
+	}
+	if len(allowed) == 0 {
+		allowed[domain.ActionHTTPBaseline] = true
+		allowed[domain.ActionDNSBaseline] = true
+		allowed[domain.ActionTLSBaseline] = true
+	}
 	rootCtx, rootCancel := context.WithCancel(context.Background())
 	return &Service{
 		store:                    opts.Store,
@@ -68,6 +80,7 @@ func NewService(opts ServiceOptions) *Service {
 		gate:                     policy.NewGate(now),
 		defaultMaxSteps:          maxSteps,
 		defaultMaxStepsPerMinute: maxPerMinute,
+		allowedActions:           allowed,
 		rootCtx:                  rootCtx,
 		rootCancel:               rootCancel,
 		runContexts:              make(map[string]context.Context),
@@ -383,17 +396,15 @@ type ProposeStepInput struct {
 	RevisesStepID   string
 }
 
-func validateProposalInput(input ProposeStepInput) error {
+func (s *Service) validateProposalInput(input ProposeStepInput) error {
 	if strings.TrimSpace(input.RunID) == "" {
 		return invalidf("运行标识不能为空")
 	}
 	if !validAgent(input.Agent) {
 		return invalidf("代理标识格式无效：仅允许字母、数字、下划线和连字符，长度不超过 32")
 	}
-	switch input.Action {
-	case domain.ActionHTTPBaseline, domain.ActionDNSBaseline, domain.ActionTLSBaseline:
-	default:
-		return invalidf("不支持的步骤类型：仅允许 http_baseline、dns_baseline、tls_baseline")
+	if !s.allowedActions[input.Action] {
+		return invalidf("不支持的步骤类型：%s", input.Action)
 	}
 	if input.Target == "" || len(input.Target) > 253 {
 		return invalidf("目标长度必须在 1 到 253 个字符之间")
@@ -418,7 +429,7 @@ func validateProposalInput(input ProposeStepInput) error {
 }
 
 func (s *Service) ProposeStep(ctx context.Context, input ProposeStepInput) (*domain.Step, error) {
-	if err := validateProposalInput(input); err != nil {
+	if err := s.validateProposalInput(input); err != nil {
 		return nil, err
 	}
 	s.mu.Lock()
@@ -765,14 +776,30 @@ func (s *Service) CompleteStep(ctx context.Context, input CompleteStepInput) err
 	if strings.TrimSpace(input.RunID) == "" || strings.TrimSpace(input.StepID) == "" {
 		return invalidf("运行标识和步骤标识不能为空")
 	}
-	if !input.Receipt.Simulated {
-		return invalidf("仅允许写入模拟回执")
-	}
 	if strings.TrimSpace(input.Receipt.Status) == "" || utf8.RuneCountInString(input.Receipt.Status) > 32 {
 		return invalidf("回执状态长度必须在 1 到 32 个字符之间")
 	}
 	if input.Receipt.ElapsedMS < 0 {
 		return invalidf("回执耗时不能为负数")
+	}
+	if !input.Receipt.Simulated {
+		if strings.TrimSpace(input.Receipt.Tool) == "" || utf8.RuneCountInString(input.Receipt.Tool) > 64 {
+			return invalidf("真实回执必须携带工具名且长度不超过 64 个字符")
+		}
+		switch input.Receipt.Status {
+		case "ok", "failed", "unavailable":
+		default:
+			return invalidf("真实回执状态无效：仅允许 ok、failed、unavailable")
+		}
+		if input.Receipt.ExitCode < -1 {
+			return invalidf("真实回执退出码无效")
+		}
+		if input.Receipt.ErrorZh != "" && utf8.RuneCountInString(input.Receipt.ErrorZh) > 500 {
+			return invalidf("真实回执失败原因长度不能超过 500 个字符")
+		}
+		if input.Receipt.OutputHash != "" && (len(input.Receipt.OutputHash) != 64) {
+			return invalidf("真实回执输出哈希必须为 64 位十六进制")
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -813,6 +840,17 @@ func (s *Service) CompleteStep(ctx context.Context, input CompleteStepInput) err
 }
 
 func (s *Service) RejectBeforeExecution(ctx context.Context, runID, stepID string) error {
+	return s.RejectApprovedStep(ctx, runID, stepID, domain.ReasonOutsideTimeWindow, "执行前复核：当前 UTC 时间不在授权时间窗内，拒绝执行步骤")
+}
+
+// RejectApprovedStep 把已批准但尚未执行的步骤写入拒绝事件（步骤非 approved 时静默忽略）。
+func (s *Service) RejectApprovedStep(ctx context.Context, runID, stepID, reasonCode, reasonZh string) error {
+	if strings.TrimSpace(runID) == "" || strings.TrimSpace(stepID) == "" {
+		return invalidf("运行标识和步骤标识不能为空")
+	}
+	if reasonCode == "" || reasonZh == "" {
+		return invalidf("拒绝原因不能为空")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	run, events, err := s.loadRunLocked(ctx, runID)
@@ -830,8 +868,8 @@ func (s *Service) RejectBeforeExecution(ctx context.Context, runID, stepID strin
 		RunID:      runID,
 		StepID:     stepID,
 		ProposalID: step.ProposalID,
-		ReasonCode: domain.ReasonOutsideTimeWindow,
-		ReasonZh:   "执行前复核：当前 UTC 时间不在授权时间窗内，拒绝执行步骤",
+		ReasonCode: reasonCode,
+		ReasonZh:   reasonZh,
 		RejectedAt: s.nowUTC(),
 	}
 	ev, err := makeEvent(domain.EventStepRejected, payload)
@@ -845,6 +883,154 @@ func (s *Service) RejectBeforeExecution(ctx context.Context, runID, stepID strin
 	for _, stored := range saved {
 		if err := run.Apply(stored); err != nil {
 			return fmt.Errorf("应用步骤拒绝事件失败：%w", err)
+		}
+	}
+	return nil
+}
+
+// InventoriedToolboxInput 是工具盘点事件的输入。
+type InventoriedToolboxInput struct {
+	RunID         string
+	Tools         []domain.ToolboxTool
+	Missing       []string
+	Available     []string
+	Provisionable []string
+}
+
+// InventoriedToolbox 写入工具盘点快照事件（运行级，供审计与重放）。
+func (s *Service) InventoriedToolbox(ctx context.Context, input InventoriedToolboxInput) error {
+	if strings.TrimSpace(input.RunID) == "" {
+		return invalidf("运行标识不能为空")
+	}
+	tools := append([]domain.ToolboxTool(nil), input.Tools...)
+	sort.Slice(tools, func(i, j int) bool { return tools[i].Name < tools[j].Name })
+	missing := append([]string(nil), input.Missing...)
+	sort.Strings(missing)
+	available := append([]string(nil), input.Available...)
+	sort.Strings(available)
+	provisionable := append([]string(nil), input.Provisionable...)
+	sort.Strings(provisionable)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	run, events, err := s.loadRunLocked(ctx, input.RunID)
+	if err != nil {
+		return err
+	}
+	if run.Stopped {
+		return fmt.Errorf("%w：%s", ErrRunStopped, input.RunID)
+	}
+	payload := domain.ToolboxInventoried{
+		RunID:         input.RunID,
+		Tools:         tools,
+		Missing:       missing,
+		Available:     available,
+		Provisionable: provisionable,
+		CheckedAt:     s.nowUTC(),
+	}
+	ev, err := makeEvent(domain.EventToolboxInventoried, payload)
+	if err != nil {
+		return err
+	}
+	saved, err := s.appendLocked(ctx, runStream(input.RunID), int64(len(events)), ev)
+	if err != nil {
+		return err
+	}
+	for _, stored := range saved {
+		if err := run.Apply(stored); err != nil {
+			return fmt.Errorf("应用工具盘点事件失败：%w", err)
+		}
+	}
+	return nil
+}
+
+// ProvisionedToolboxInput 是自动安装事件的输入。
+type ProvisionedToolboxInput struct {
+	RunID  string
+	Tool   string
+	Method string
+	Pkg    string
+	Prefix string
+	Path   string
+}
+
+// ProvisionedToolbox 写入自动安装台账事件。
+func (s *Service) ProvisionedToolbox(ctx context.Context, input ProvisionedToolboxInput) error {
+	if strings.TrimSpace(input.RunID) == "" || strings.TrimSpace(input.Tool) == "" {
+		return invalidf("运行标识与工具名不能为空")
+	}
+	if utf8.RuneCountInString(input.Method) > 32 || utf8.RuneCountInString(input.Prefix) > 512 || utf8.RuneCountInString(input.Path) > 1024 {
+		return invalidf("安装台账字段长度超出限制")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	run, events, err := s.loadRunLocked(ctx, input.RunID)
+	if err != nil {
+		return err
+	}
+	if run.Stopped {
+		return fmt.Errorf("%w：%s", ErrRunStopped, input.RunID)
+	}
+	payload := domain.ToolboxProvisioned{
+		RunID:         input.RunID,
+		Tool:          input.Tool,
+		Method:        input.Method,
+		Pkg:           input.Pkg,
+		Prefix:        input.Prefix,
+		Path:          input.Path,
+		ProvisionedAt: s.nowUTC(),
+	}
+	ev, err := makeEvent(domain.EventToolboxProvisioned, payload)
+	if err != nil {
+		return err
+	}
+	saved, err := s.appendLocked(ctx, runStream(input.RunID), int64(len(events)), ev)
+	if err != nil {
+		return err
+	}
+	for _, stored := range saved {
+		if err := run.Apply(stored); err != nil {
+			return fmt.Errorf("应用工具安装事件失败：%w", err)
+		}
+	}
+	return nil
+}
+
+// CleanedToolboxInput 是临时前缀清理事件的输入。
+type CleanedToolboxInput struct {
+	RunID  string
+	Prefix string
+}
+
+// CleanedToolbox 写入临时前缀清理台账事件；重复调用直接忽略。
+func (s *Service) CleanedToolbox(ctx context.Context, input CleanedToolboxInput) error {
+	if strings.TrimSpace(input.RunID) == "" {
+		return invalidf("运行标识不能为空")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	run, events, err := s.loadRunLocked(ctx, input.RunID)
+	if err != nil {
+		return err
+	}
+	if run.Toolbox != nil && run.Toolbox.Cleaned {
+		return nil
+	}
+	payload := domain.ToolboxCleaned{
+		RunID:     input.RunID,
+		Prefix:    input.Prefix,
+		RemovedAt: s.nowUTC(),
+	}
+	ev, err := makeEvent(domain.EventToolboxCleaned, payload)
+	if err != nil {
+		return err
+	}
+	saved, err := s.appendLocked(ctx, runStream(input.RunID), int64(len(events)), ev)
+	if err != nil {
+		return err
+	}
+	for _, stored := range saved {
+		if err := run.Apply(stored); err != nil {
+			return fmt.Errorf("应用工具清理事件失败：%w", err)
 		}
 	}
 	return nil
