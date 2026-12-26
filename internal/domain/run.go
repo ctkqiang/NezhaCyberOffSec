@@ -58,6 +58,19 @@ type Run struct {
 	Stopped      bool
 	StopReason   string
 	StoppedAt    time.Time
+	Toolbox      *RunToolbox
+}
+
+// RunToolbox 是一次运行的工具环境快照与安装/清理台账。
+type RunToolbox struct {
+	Tools         []ToolboxTool
+	Missing       []string
+	Available     []string
+	Provisionable []string
+	CheckedAt     time.Time
+	Provisions    []ToolboxProvisioned
+	Cleaned       bool
+	CleanedAt     time.Time
 }
 
 func NewRun() *Run {
@@ -212,6 +225,45 @@ func (r *Run) Apply(ev eventstore.Event) error {
 		r.Stopped = true
 		r.StopReason = payload.Reason
 		r.StoppedAt = toUTC(payload.StoppedAt)
+	case EventToolboxInventoried:
+		payload, err := unmarshalPayload[ToolboxInventoried](ev)
+		if err != nil {
+			return err
+		}
+		r.Toolbox = &RunToolbox{
+			Tools:         append([]ToolboxTool(nil), payload.Tools...),
+			Missing:       append([]string(nil), payload.Missing...),
+			Available:     append([]string(nil), payload.Available...),
+			Provisionable: append([]string(nil), payload.Provisionable...),
+			CheckedAt:     toUTC(payload.CheckedAt),
+		}
+	case EventToolboxProvisioned:
+		payload, err := unmarshalPayload[ToolboxProvisioned](ev)
+		if err != nil {
+			return err
+		}
+		if r.Toolbox == nil {
+			r.Toolbox = &RunToolbox{}
+		}
+		r.Toolbox.Provisions = append(r.Toolbox.Provisions, ToolboxProvisioned{
+			RunID:         payload.RunID,
+			Tool:          payload.Tool,
+			Method:        payload.Method,
+			Pkg:           payload.Pkg,
+			Prefix:        payload.Prefix,
+			Path:          payload.Path,
+			ProvisionedAt: toUTC(payload.ProvisionedAt),
+		})
+	case EventToolboxCleaned:
+		payload, err := unmarshalPayload[ToolboxCleaned](ev)
+		if err != nil {
+			return err
+		}
+		if r.Toolbox == nil {
+			r.Toolbox = &RunToolbox{}
+		}
+		r.Toolbox.Cleaned = true
+		r.Toolbox.CleanedAt = toUTC(payload.RemovedAt)
 	default:
 		return fmt.Errorf("未知事件类型：%s", ev.Type)
 	}
