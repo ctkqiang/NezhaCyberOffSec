@@ -1,0 +1,207 @@
+syntax = "proto3";
+
+package engine.v1;
+
+option go_package = "nezha_cyber_offsec/internal/grpcapi/pb;enginev1";
+
+service Engine {
+  rpc ListRuns(ListRunsRequest) returns (ListRunsResponse);
+  rpc CreateRun(CreateRunRequest) returns (CreateRunResponse);
+  rpc GetRun(GetRunRequest) returns (GetRunResponse);
+  rpc ListSteps(ListStepsRequest) returns (ListStepsResponse);
+  rpc ApproveStep(ApproveStepRequest) returns (ApproveStepResponse);
+  rpc PlanRun(PlanRunRequest) returns (PlanRunResponse);
+  rpc ImportTelemetry(ImportTelemetryRequest) returns (ImportTelemetryResponse);
+  rpc TriggerKillSwitch(TriggerKillSwitchRequest) returns (TriggerKillSwitchResponse);
+  rpc StreamEvents(StreamEventsRequest) returns (stream Event);
+  rpc GetTimeline(GetTimelineRequest) returns (GetTimelineResponse);
+  rpc GetFindings(GetFindingsRequest) returns (GetFindingsResponse);
+  rpc GetCoverage(GetCoverageRequest) returns (GetCoverageResponse);
+  rpc GetStatus(GetStatusRequest) returns (GetStatusResponse);
+}
+
+message Event {
+  string id = 1;
+  string stream_id = 2;
+  int64 version = 3;
+  string type = 4;
+  string payload_json = 5;
+  string recorded_at = 6;
+}
+
+message ListRunsRequest {}
+
+message RunSummary {
+  string run_id = 1;
+  string engagement_id = 2;
+  string status = 3;
+  string stop_reason = 4;
+  string created_at = 5;
+  string stopped_at = 6;
+  repeated string allowlist = 7;
+  string window_start = 8;
+  string window_end = 9;
+  bool ownership_verified = 10;
+  int32 max_steps = 11;
+  int32 max_steps_per_minute = 12;
+  int32 approved_steps = 13;
+  int32 rejected_steps = 14;
+  int32 completed_steps = 15;
+  int32 proposed_steps = 16;
+  int32 detected_steps = 17;
+  int32 missed_steps = 18;
+  int32 noisy_steps = 19;
+}
+
+message ListRunsResponse {
+  repeated RunSummary runs = 1;
+}
+
+message CreateRunRequest {
+  string engagement_id = 1;
+  repeated string allowlist = 2;
+  string window_start = 3;
+  string window_end = 4;
+  bool ownership_verified = 5;
+  int32 max_steps = 6;
+  int32 max_steps_per_minute = 7;
+}
+
+message CreateRunResponse {
+  RunSummary run = 1;
+  string message_zh = 2;
+}
+
+message GetRunRequest {
+  string run_id = 1;
+}
+
+message GetRunResponse {
+  RunSummary run = 1;
+}
+
+message ListStepsRequest {
+  string run_id = 1;
+}
+
+message Step {
+  string step_id = 1;
+  string run_id = 2;
+  string proposal_id = 3;
+  string agent = 4;
+  string action = 5;
+  string target = 6;
+  string rationale = 7;
+  repeated string expected_signals = 8;
+  string status = 9;
+  string proposed_at = 10;
+  string approved_at = 11;
+  string gate_result = 12;
+  string gate_summary_json = 13;
+  string rejected_at = 14;
+  string reason_code = 15;
+  string reason_zh = 16;
+  string completed_at = 17;
+  string receipt_status = 18;
+  int64 receipt_elapsed_ms = 19;
+  bool receipt_simulated = 20;
+  string revises_step_id = 21;
+  string classification = 22;
+  repeated string alert_ids = 23;
+  string correlated_at = 24;
+  string window_start = 25;
+  string window_end = 26;
+}
+
+message ListStepsResponse {
+  string run_id = 1;
+  string run_status = 2;
+  string stop_reason = 3;
+  repeated Step steps = 4;
+}
+
+message ApproveStepRequest {
+  string run_id = 1;
+  string step_id = 2;
+}
+
+message ApproveStepResponse {
+  Step step = 1;
+  string message_zh = 2;
+}
+
+message PlanRunRequest {
+  string run_id = 1;
+}
+
+message PlanRunResponse {
+  bool accepted = 1;
+  string message_zh = 2;
+}
+
+message ImportTelemetryRequest {
+  string run_id = 1;
+  string alert_id = 2;
+  string step_id = 3;
+  string observed_at = 4;
+  string source = 5;
+  string rule = 6;
+  string message = 7;
+}
+
+message ImportTelemetryResponse {
+  string alert_id = 1;
+  bool duplicate = 2;
+  string message_zh = 3;
+}
+
+message TriggerKillSwitchRequest {
+  string run_id = 1;
+  bool confirmed = 2;
+}
+
+message TriggerKillSwitchResponse {
+  bool triggered = 1;
+  int32 stopped_runs = 2;
+  string message_zh = 3;
+}
+
+message StreamEventsRequest {
+  string run_id = 1;
+}
+
+message GetTimelineRequest {
+  string run_id = 1;
+}
+
+message GetTimelineResponse {
+  string run_id = 1;
+  string json = 2;
+}
+
+message GetFindingsRequest {
+  string run_id = 1;
+}
+
+message GetFindingsResponse {
+  string run_id = 1;
+  string json = 2;
+}
+
+message GetCoverageRequest {
+  string run_id = 1;
+}
+
+message GetCoverageResponse {
+  string run_id = 1;
+  string json = 2;
+}
+
+message GetStatusRequest {}
+
+message GetStatusResponse {
+  bool kill_switch_active = 1;
+  int32 active_runs = 2;
+  string status_zh = 3;
+  string version = 4;
+}
