@@ -1,0 +1,959 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>哪吒网络安全红队 · 授权红队指挥控制台文档</title>
+  <link rel="icon" type="image/svg+xml" href="./assets/logo.svg" />
+  <link rel="stylesheet" href="./styles/tdesign.css" />
+  <link rel="stylesheet" href="./styles/docs.css" />
+</head>
+<body>
+  <header class="docs-header">
+    <div class="docs-header__left">
+      <button id="menu-toggle" class="t-button t-button--variant-outline docs-menu-toggle" type="button" aria-label="展开导航目录">目录</button>
+      <a class="docs-brand" href="#overview">
+        <img class="docs-brand__logo" src="./assets/logo.svg" alt="哪吒网络安全红队徽记" />
+        <span class="docs-brand__meta">
+          <span class="docs-brand__title">哪吒网络安全红队</span>
+          <span class="docs-brand__sub">授权红队指挥控制台 · 技术文档</span>
+        </span>
+      </a>
+    </div>
+    <div class="docs-header__actions">
+      <span class="t-tag t-tag--primary">事件溯源</span>
+      <span class="t-tag t-tag--danger">失效关闭</span>
+      <button id="theme-toggle" class="t-button t-button--variant-outline" type="button">深色模式</button>
+      <a class="t-button t-button--theme-primary" href="#quickstart">快速开始</a>
+    </div>
+  </header>
+
+  <div id="docs-drawer-mask" class="docs-drawer-mask"></div>
+
+  <div class="docs-shell">
+    <aside id="docs-aside" class="docs-aside" aria-label="文档侧边导航">
+      <div class="docs-aside__search">
+        <input id="nav-search" class="t-input" type="search" placeholder="筛选章节目录..." aria-label="筛选章节目录" />
+      </div>
+
+      <div class="docs-nav-group">
+        <div class="docs-nav-group__title">概览与规范</div>
+        <ul class="docs-nav-list">
+          <li><a class="docs-nav-link is-active" href="#overview">项目总览</a></li>
+          <li><a class="docs-nav-link" href="#redlines">范围红线</a></li>
+          <li><a class="docs-nav-link" href="#quickstart">快速开始</a></li>
+          <li><a class="docs-nav-link" href="#config">配置说明</a></li>
+        </ul>
+      </div>
+
+      <div class="docs-nav-group">
+        <div class="docs-nav-group__title">架构与领域设计</div>
+        <ul class="docs-nav-list">
+          <li><a class="docs-nav-link" href="#architecture">架构概览与目录</a></li>
+          <li><a class="docs-nav-link" href="#events">领域事件目录</a></li>
+          <li><a class="docs-nav-link" href="#policy-gate">策略闸门</a></li>
+          <li><a class="docs-nav-link" href="#engine-mechanics">执行、关联与规划</a></li>
+        </ul>
+      </div>
+
+      <div class="docs-nav-group">
+        <div class="docs-nav-group__title">接口与管理界面</div>
+        <ul class="docs-nav-list">
+          <li><a class="docs-nav-link" href="#api">gRPC 与 HTTP API</a></li>
+          <li><a class="docs-nav-link" href="#console">管理界面与截图</a></li>
+          <li><a class="docs-nav-link" href="#verification">测试、验收与限制</a></li>
+        </ul>
+      </div>
+    </aside>
+
+    <main class="docs-main">
+      <section id="overview" class="docs-section">
+        <div class="t-card docs-hero">
+          <div class="docs-hero__top">
+            <img class="docs-hero__logo" src="./assets/logo.svg" alt="哪吒网络安全红队徽记" />
+            <div>
+              <div class="docs-hero__eyebrow">
+                <span class="t-tag t-tag--primary">Go 1.27+</span>
+                <span class="t-tag t-tag--default">Gin + gRPC</span>
+                <span class="t-tag t-tag--success">Vue 3 内嵌</span>
+                <span class="t-tag t-tag--default">SQLite / PostgreSQL</span>
+                <span class="t-tag t-tag--warning">简体中文</span>
+              </div>
+              <h1 class="docs-hero__title">哪吒网络安全红队 · 授权红队指挥控制台</h1>
+              <p class="docs-hero__tagline">授权之内，步步留痕</p>
+              <p class="docs-hero__desc">
+                面向授权、限时安全验证的私有红队指挥控制台。系统以事件溯源为核心，围绕「授权范围 → 规划提案 → 策略闸门 → 安全桩执行 → 遥测关联 → 投影与控制台展示」构建可审计、可重放、可终止的完整控制闭环。
+              </p>
+              <p class="docs-hero__desc">
+                全部用户可见内容（控制台界面、CLI 输出、日志、错误消息、文档）均为简体中文；Go 标识符、领域事件名与线协议字段保留英文。
+              </p>
+              <div class="docs-hero__actions">
+                <a class="t-button t-button--theme-primary t-button--size-l" href="#quickstart">立即部署启动</a>
+                <a class="t-button t-button--variant-outline t-button--size-l" href="#console">查看 11 张实拍截图</a>
+                <a class="t-button t-button--variant-outline t-button--size-l" href="#architecture">阅读架构设计</a>
+              </div>
+            </div>
+          </div>
+
+          <div id="hero-preview" class="docs-hero__preview" title="点击查看大图">
+            <img src="./screenshots/01-dashboard.png" alt="控制台仪表盘总览" />
+            <div class="docs-hero__caption">
+              <span>控制台仪表盘总览（本地验收会话实拍，点击可放大浏览全部 11 张截图）</span>
+              <span class="t-tag t-tag--default">01-dashboard.png</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="redlines" class="docs-section">
+        <div class="docs-section__head">
+          <h2 class="docs-section__title">范围红线</h2>
+          <span class="t-tag t-tag--danger">仅控制平面 · 严格边界</span>
+        </div>
+
+        <div class="t-alert t-alert--error">
+          <span class="t-alert__icon">!</span>
+          <div class="t-alert__content">
+            <div class="t-alert__title">本项目只实现控制平面，严格遵守以下边界：</div>
+            <ul class="docs-list">
+              <li>不生成、不实现任何漏洞利用代码、漏洞扫描器、规避逻辑或真实攻击执行。</li>
+              <li>不提供任意命令执行、Shell 脚本生成、原始 HTTP 请求体、自定义请求头或攻击载荷字段。</li>
+              <li>第一版执行器只有安全桩 <code>StubExecutor</code>：不发起任何真实网络请求，只校验归因签名并返回确定性的安全回执。</li>
+              <li>规划子代理只允许 <code>http_baseline</code>、<code>dns_baseline</code>、<code>tls_baseline</code> 三种声明式基线验证步骤。</li>
+              <li>没有自动降级模式或离线演示模式；缺少必需密钥时服务拒绝启动。</li>
+              <li>仅监听本机回环地址，不提供登录鉴权，定位为本地私有指挥台。</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <section id="quickstart" class="docs-section">
+        <div class="docs-section__head">
+          <h2 class="docs-section__title">快速开始</h2>
+          <span class="t-tag t-tag--primary">本地私有部署</span>
+        </div>
+
+        <h3 class="docs-h3">1. 准备环境变量</h3>
+        <div class="t-table-wrap">
+          <table class="t-table">
+            <thead>
+              <tr>
+                <th>环境变量</th>
+                <th>是否必需</th>
+                <th>说明</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>DEEPSEEK_API_KEY</code></td>
+                <td><span class="t-tag t-tag--danger">必需（serve）</span></td>
+                <td>DeepSeek API 密钥，仅通过 <code>Authorization: Bearer</code> 请求头发送，绝不写入事件、配置、日志、错误或界面</td>
+              </tr>
+              <tr>
+                <td><code>DEEPSEEK_MODEL</code></td>
+                <td><span class="t-tag t-tag--danger">必需（serve）</span></td>
+                <td>DeepSeek 模型名</td>
+              </tr>
+              <tr>
+                <td><code>BAS_HMAC_SECRET</code></td>
+                <td><span class="t-tag t-tag--danger">必需（serve）</span></td>
+                <td>桩执行器归因签名密钥，绝不写入事件、配置、日志、错误或界面</td>
+              </tr>
+              <tr>
+                <td><code>DEEPSEEK_TIMEOUT</code></td>
+                <td><span class="t-tag t-tag--default">可选</span></td>
+                <td>模型调用超时，支持 <code>30s</code> 或 <code>45</code>（秒），默认 <code>30s</code></td>
+              </tr>
+              <tr>
+                <td><code>DEEPSEEK_BASE_URL</code></td>
+                <td><span class="t-tag t-tag--default">可选</span></td>
+                <td>模型服务地址，仅用于兼容网关或本地测试，默认 <code>https://api.deepseek.com</code></td>
+              </tr>
+              <tr>
+                <td><code>BAS_POSTGRES_DSN</code></td>
+                <td><span class="t-tag t-tag--warning">条件必需</span></td>
+                <td><code>database.driver</code> 为 <code>postgres</code> 时提供的 PostgreSQL 连接串</td>
+              </tr>
+              <tr>
+                <td><code>BAS_GRPC_ADDR</code></td>
+                <td><span class="t-tag t-tag--default">可选（CLI）</span></td>
+                <td>CLI 子命令连接的核心引擎 gRPC 地址，默认 <code>127.0.0.1:9090</code></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="t-alert t-alert--warning">
+          <span class="t-alert__icon">!</span>
+          <div class="t-alert__content">
+            <div class="t-alert__message">缺少 <code>DEEPSEEK_API_KEY</code>、<code>DEEPSEEK_MODEL</code> 或 <code>BAS_HMAC_SECRET</code> 时，<code>serve</code> 会输出中文原因并以非零状态码退出，不会启动控制台。</div>
+          </div>
+        </div>
+
+        <h3 class="docs-h3">2. 启动服务</h3>
+        <div class="docs-codeblock">
+          <div class="docs-codeblock__bar">
+            <span>bash · 启动核心引擎与控制台</span>
+            <button class="t-button t-button--variant-text t-button--size-s" type="button" data-copy-btn>复制</button>
+          </div>
+          <pre><code>export DEEPSEEK_API_KEY="你的 DeepSeek 密钥"
+export DEEPSEEK_MODEL="deepseek-chat"
+export BAS_HMAC_SECRET="本地随机会话密钥"
+
+go run ./cmd/engine serve</code></pre>
+        </div>
+        <p class="docs-p">
+          启动成功后会输出中文启动信息与控制台地址（默认 <code>http://127.0.0.1:8080</code>），gRPC 核心服务默认监听 <code>127.0.0.1:9090</code>，事件默认持久化到 SQLite 文件 <code>data/bas.db</code>。收到 <code>SIGINT</code>/<code>SIGTERM</code> 时，服务会先终止活跃运行并写入 <code>run.stopped(shutdown)</code> 事件、结束 SSE 长连接，然后安全退出。
+        </p>
+
+        <h3 class="docs-h3">3. 使用 CLI 驱动全链路</h3>
+        <p class="docs-p">另开终端，通过 CLI 子命令调用同一套 gRPC 服务：</p>
+        <div class="docs-codeblock">
+          <div class="docs-codeblock__bar">
+            <span>bash · CLI 全链路命令</span>
+            <button class="t-button t-button--variant-text t-button--size-s" type="button" data-copy-btn>复制</button>
+          </div>
+          <pre><code>go run ./cmd/engine status
+
+go run ./cmd/engine create-run \
+  --engagement ENG-2026-001 \
+  --targets "example.com,*.example.org,10.0.0.0/8" \
+  --window-start "2026-07-01T09:00:00Z" \
+  --window-end "2026-07-01T12:00:00Z" \
+  --ownership-verified \
+  --max-steps 30 \
+  --max-per-minute 5
+
+go run ./cmd/engine runs
+go run ./cmd/engine run run-1
+go run ./cmd/engine steps run-1
+
+go run ./cmd/engine telemetry \
+  --run run-1 \
+  --alert alert-1001 \
+  --step step-1 \
+  --observed-at now \
+  --source ids \
+  --rule baseline-response \
+  --message "检测到基线 HTTP 请求"
+
+go run ./cmd/engine projections coverage --run run-1
+go run ./cmd/engine projections findings --run run-1
+go run ./cmd/engine projections timeline --run run-1
+
+go run ./cmd/engine stream --run run-1
+
+go run ./cmd/engine kill-switch --run run-1 --confirm
+go run ./cmd/engine kill-switch --confirm</code></pre>
+        </div>
+        <p class="docs-p docs-muted">
+          CLI 子命令名须位于参数首位；子命令内部的 flag 与位置参数支持任意顺序，例如 <code>go run ./cmd/engine steps &lt;run_id&gt; --grpc 127.0.0.1:9090</code> 与 <code>go run ./cmd/engine steps --grpc 127.0.0.1:9090 &lt;run_id&gt;</code> 等价。
+        </p>
+
+        <h3 class="docs-h3">4. 离线重放并与在线投影比对</h3>
+        <div class="docs-codeblock">
+          <div class="docs-codeblock__bar">
+            <span>bash · 确定性重放与比对</span>
+            <button class="t-button t-button--variant-text t-button--size-s" type="button" data-copy-btn>复制</button>
+          </div>
+          <pre><code>go run ./cmd/replay run-1
+go run ./cmd/replay --compare http://127.0.0.1:8080 run-1</code></pre>
+        </div>
+        <p class="docs-p">
+          <code>replay</code> 读取事件存储中 <code>run:&lt;run_id&gt;</code> 流，校验首条事件必须为 <code>run.created</code>、版本从 1 连续递增，并校验运行聚合水合成功，随后用全新的投影注册表重放该运行的事件。输出包含 <code>run_id</code>、<code>event_count</code>、<code>timeline</code>、<code>findings</code>、<code>coverage</code>。传入 <code>--compare</code> 时，会与在线控制台的 <code>/api/v1/projections/{timeline|findings|coverage}?run_id=...</code> 逐项做 JSON 语义比对，一致时在标准错误输出「比对通过：重放结果与在线投影完全一致（timeline、findings、coverage）」。
+        </p>
+      </section>
+
+      <section id="config" class="docs-section">
+        <div class="docs-section__head">
+          <h2 class="docs-section__title">配置说明</h2>
+          <span class="t-tag t-tag--default">config.yaml</span>
+        </div>
+
+        <div class="docs-grid-2">
+          <div class="docs-codeblock" style="margin:0;">
+            <div class="docs-codeblock__bar">
+              <span>yaml · 根目录 config.yaml</span>
+              <button class="t-button t-button--variant-text t-button--size-s" type="button" data-copy-btn>复制</button>
+            </div>
+            <pre><code>database:
+  driver: sqlite
+  sqlite:
+    path: data/bas.db
+  postgres:
+    dsn_env: BAS_POSTGRES_DSN
+policy:
+  max_steps_per_run: 30
+  max_steps_per_minute: 5
+correlation:
+  window: 2m
+server:
+  http: 127.0.0.1:8080
+  grpc: 127.0.0.1:9090</code></pre>
+          </div>
+
+          <div class="t-card">
+            <div class="t-card__header">
+              <h3 class="t-card__title">严格配置校验规则</h3>
+              <span class="t-tag t-tag--primary">Fail-Fast</span>
+            </div>
+            <div class="t-card__body">
+              <ul class="docs-list" style="margin:0;">
+                <li><code>database.driver</code> 仅支持 <code>sqlite</code>（纯 Go 驱动 <code>modernc.org/sqlite</code>）或 <code>postgres</code>（<code>pgx/v5</code>）。</li>
+                <li><code>policy.max_steps_per_run</code> 与 <code>policy.max_steps_per_minute</code> 取值范围为 1 到 1000，默认 30 与 5；创建运行时可通过 <code>max_steps</code>、<code>max_steps_per_minute</code> 覆盖（0 表示使用配置默认值）。</li>
+                <li><code>correlation.window</code> 为大于 0 的时长，默认 <code>2m</code>。</li>
+                <li><code>server.http</code> 与 <code>server.grpc</code> 仅允许监听回环地址（<code>127.0.0.1</code>、<code>::1</code>、<code>localhost</code> 或回环网段地址），端口范围 1 到 65535。</li>
+                <li>配置文件启用严格字段校验，未知字段、类型错误或非法取值均会以中文错误拒绝加载。</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="architecture" class="docs-section">
+        <div class="docs-section__head">
+          <h2 class="docs-section__title">架构概览与目录结构</h2>
+          <span class="t-tag t-tag--primary">CQRS / Event Sourcing</span>
+        </div>
+
+        <div class="docs-arch">
+          <div class="docs-arch__row">
+            <div class="docs-arch__node">Vue 3 管理界面（内嵌 <code>web/dist</code>）</div>
+            <div class="docs-arch__arrow">↓ HTTP / SSE</div>
+            <div class="docs-arch__node">Gin 控制面（<code>internal/httpapi</code>）</div>
+            <div class="docs-arch__arrow">↓ gRPC</div>
+            <div class="docs-arch__node">gRPC 核心服务（<code>internal/grpcapi</code>）</div>
+            <div class="docs-arch__arrow">↓ 命令编排</div>
+            <div class="docs-arch__node docs-arch__node--primary">应用命令服务 <code>app.Service</code>（唯一事件写入者）</div>
+            <div class="docs-arch__arrow">↓ 乐观并发追加 + 总线发布</div>
+            <div class="docs-arch__node docs-arch__node--storage">事件存储 <code>eventstore</code>（Memory / SQLite / PostgreSQL）</div>
+            <div class="docs-arch__arrow">↓ 事件总线 <code>bus</code> 驱动核心引擎 <code>app.Engine</code></div>
+          </div>
+          <div class="docs-arch__modules">
+            <div class="docs-arch__mod">
+              <strong>投影注册表</strong>
+              <span>projections<br />timeline / findings / coverage</span>
+            </div>
+            <div class="docs-arch__mod">
+              <strong>规划子代理</strong>
+              <span>planner → DeepSeek<br />严格 JSON Schema</span>
+            </div>
+            <div class="docs-arch__mod">
+              <strong>策略闸门</strong>
+              <span>policy.Gate<br />失效关闭</span>
+            </div>
+            <div class="docs-arch__mod">
+              <strong>安全桩执行器</strong>
+              <span>runners.StubExecutor<br />HMAC 归因</span>
+            </div>
+            <div class="docs-arch__mod">
+              <strong>关联器</strong>
+              <span>correlator<br />missed / detected / noisy</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="docs-grid-2">
+          <div class="t-card">
+            <div class="t-card__header"><h3 class="t-card__title">核心约束</h3></div>
+            <div class="t-card__body">
+              <ul class="docs-list" style="margin:0;">
+                <li><strong>事件溯源与乐观并发</strong>：所有状态变更都通过类型化领域事件追加到事件流，写入时携带 <code>stream_id</code> 与 <code>expected_version</code>；发生版本冲突时返回中文版本冲突错误，不覆盖历史。流版本从 1 开始，新流使用 <code>expected_version=0</code>。</li>
+                <li><strong>唯一写入者</strong>：子代理（planner、correlator）不持有事件存储写权限或执行权限，所有事件由应用命令服务 <code>internal/app.Service</code> 追加。服务内使用互斥锁序列化写入与发布，并保证事件全局唯一 ID。</li>
+                <li><strong>失效关闭策略闸门</strong>：任何来源的步骤提案在进入执行前，都必须先经过 <code>internal/policy.Gate</code> 评估；只有评估通过才追加 <code>step.approved</code>，否则追加 <code>step.rejected</code>。</li>
+                <li><strong>确定性重放</strong>：领域层时间、ID 与随机源均通过依赖注入提供，事件载荷不写入「当前时间」，投影重放可确定性重建；投影按事件 ID 去重，重复投递保持幂等。</li>
+                <li><strong>纯 Go SQLite</strong>：<code>modernc.org/sqlite</code> 无需 CGO；SQLite 使用 WAL、单写连接与忙超时；PostgreSQL 将唯一约束冲突（SQLSTATE 23505）转换为版本冲突错误。</li>
+              </ul>
+            </div>
+          </div>
+
+          <div class="docs-codeblock" style="margin:0;">
+            <div class="docs-codeblock__bar">
+              <span>text · 目录结构</span>
+              <button class="t-button t-button--variant-text t-button--size-s" type="button" data-copy-btn>复制</button>
+            </div>
+            <pre><code>cmd/engine/                  核心服务与 CLI 入口
+cmd/replay/                  离线事件重放入口（支持 --compare）
+config.yaml                  根配置
+migrations/sqlite/           SQLite 事件表迁移
+migrations/postgres/         PostgreSQL 事件表迁移
+proto/engine/v1/engine.proto gRPC 服务定义
+buf.yaml、buf.gen.yaml       protobuf 生成配置
+internal/eventstore/         事件模型、内存/SQLite/PG 存储
+internal/domain/             领域事件、运行聚合与水合
+internal/policy/             允许列表规范化与策略闸门
+internal/llm/                DeepSeek 客户端与 JSON Schema 校验
+internal/agents/planner/     规划子代理与自适应复测
+internal/agents/correlator/  窗口内遥测警报关联器
+internal/runners/            安全桩执行器与 HMAC 归因
+internal/projections/        时间线、发现、覆盖投影注册表
+internal/bus/                进程内事件总线（慢消费者不阻塞）
+internal/config/             配置加载与校验
+internal/app/                应用命令服务与核心引擎
+internal/grpcapi/            gRPC 服务实现与 pb 生成代码
+internal/httpapi/            Gin REST API、SSE、静态资源
+web/                         Vue 3 + Vite 前端源码与产物
+docs/                        TDesign 文档页、徽记与验收截图</code></pre>
+          </div>
+        </div>
+      </section>
+
+      <section id="events" class="docs-section">
+        <div class="docs-section__head">
+          <h2 class="docs-section__title">领域事件目录</h2>
+          <span class="t-tag t-tag--default">9 类类型化事件</span>
+        </div>
+        <p class="docs-p">
+          运行事件流标识为 <code>run:&lt;run_id&gt;</code>，授权事件流标识为 <code>engagement:&lt;engagement_id&gt;</code>。<code>run:&lt;run_id&gt;</code> 流的第一条事件必须为 <code>run.created</code>，并携带完整的授权范围快照。事件 ID 全局唯一。
+        </p>
+
+        <div class="t-table-wrap">
+          <table class="t-table">
+            <thead>
+              <tr>
+                <th>事件</th>
+                <th>触发时机</th>
+                <th>关键载荷字段</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><span class="t-tag t-tag--primary">engagement.scope_verified</span></td>
+                <td>创建授权运行并登记授权范围</td>
+                <td><code>engagement_id</code>、<code>allowlist</code>、<code>window</code>、<code>ownership_verified</code>、<code>max_steps</code>、<code>max_steps_per_minute</code>、<code>verified_at</code></td>
+              </tr>
+              <tr>
+                <td><span class="t-tag t-tag--primary">run.created</span></td>
+                <td>创建运行</td>
+                <td><code>run_id</code>、<code>engagement_id</code>、<code>scope</code>、<code>created_at</code></td>
+              </tr>
+              <tr>
+                <td><span class="t-tag t-tag--default">step.proposed</span></td>
+                <td>规划子代理提出提案或手动提议</td>
+                <td><code>run_id</code>、<code>step_id</code>、<code>proposal_id</code>、<code>agent</code>、<code>action</code>、<code>target</code>、<code>rationale</code>、<code>expected_signals</code>、<code>proposed_at</code>、<code>revises_step_id</code>（可选）</td>
+              </tr>
+              <tr>
+                <td><span class="t-tag t-tag--success">step.approved</span></td>
+                <td>策略闸门放行</td>
+                <td><code>run_id</code>、<code>step_id</code>、<code>approved_at</code>、<code>gate</code>（批准计数、额度、每分钟计数、检查时间）</td>
+              </tr>
+              <tr>
+                <td><span class="t-tag t-tag--danger">step.rejected</span></td>
+                <td>策略闸门拒绝或执行前复核过期</td>
+                <td><code>run_id</code>、<code>step_id</code>、<code>proposal_id</code>、<code>reason_code</code>、<code>reason_zh</code>、<code>rejected_at</code></td>
+              </tr>
+              <tr>
+                <td><span class="t-tag t-tag--success">step.completed</span></td>
+                <td>桩执行器返回回执</td>
+                <td><code>run_id</code>、<code>step_id</code>、<code>completed_at</code>、<code>receipt</code>（<code>status</code>、<code>elapsed_ms</code>、<code>simulated</code>）</td>
+              </tr>
+              <tr>
+                <td><span class="t-tag t-tag--default">telemetry.imported</span></td>
+                <td>导入外部遥测警报</td>
+                <td><code>run_id</code>、<code>alert_id</code>、<code>step_id</code>（背景警报为空）、<code>observed_at</code>、<code>source</code>、<code>rule</code>、<code>message</code></td>
+              </tr>
+              <tr>
+                <td><span class="t-tag t-tag--warning">telemetry.correlated</span></td>
+                <td>关联器完成或更新分类</td>
+                <td><code>run_id</code>、<code>step_id</code>、<code>alert_ids</code>、<code>classification</code>、<code>window</code>、<code>correlated_at</code></td>
+              </tr>
+              <tr>
+                <td><span class="t-tag t-tag--danger">run.stopped</span></td>
+                <td>Kill switch、额度耗尽、人工停止或服务停机</td>
+                <td><code>run_id</code>、<code>reason</code>、<code>stopped_at</code></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="policy-gate" class="docs-section">
+        <div class="docs-section__head">
+          <h2 class="docs-section__title">策略闸门</h2>
+          <span class="t-tag t-tag--danger">6 级顺序评估 · Fail-Closed</span>
+        </div>
+        <p class="docs-p">闸门按以下顺序评估，任一项不通过即拒绝；拒绝会写入 <code>step.rejected</code>：</p>
+
+        <div class="t-card">
+          <div class="t-card__body">
+            <ol class="t-steps">
+              <li class="t-steps-item t-steps-item--danger">
+                <span class="t-steps-item__icon">1</span>
+                <div class="t-steps-item__content">
+                  <div class="t-steps-item__title">
+                    <span>Kill switch / 上下文取消</span>
+                    <span class="t-tag t-tag--danger">kill_switch</span>
+                  </div>
+                  <p class="t-steps-item__desc">「Kill switch 已触发，拒绝执行步骤并终止运行」，终止运行。</p>
+                </div>
+              </li>
+              <li class="t-steps-item">
+                <span class="t-steps-item__icon">2</span>
+                <div class="t-steps-item__content">
+                  <div class="t-steps-item__title">
+                    <span>所有权验证</span>
+                    <span class="t-tag t-tag--warning">ownership_unverified</span>
+                  </div>
+                  <p class="t-steps-item__desc">「未完成目标所有权验证，拒绝执行步骤」。</p>
+                </div>
+              </li>
+              <li class="t-steps-item">
+                <span class="t-steps-item__icon">3</span>
+                <div class="t-steps-item__content">
+                  <div class="t-steps-item__title">
+                    <span>目标格式与允许列表</span>
+                    <span class="t-tag t-tag--warning">invalid_target</span>
+                    <span class="t-tag t-tag--warning">target_not_allowed</span>
+                  </div>
+                  <p class="t-steps-item__desc">
+                    非法目标格式 → <code>invalid_target</code>（「目标格式无效，拒绝执行步骤」）；目标不在允许列表 → <code>target_not_allowed</code>（「目标不在授权允许列表内，拒绝执行步骤」）。允许列表支持精确域名、<code>*.example.com</code> 子域通配（仅匹配子域，不匹配根域，支持多级子域）与 CIDR 网段（解析真实 IP 后按包含关系匹配，不匹配裸 IP 条目）。
+                  </p>
+                </div>
+              </li>
+              <li class="t-steps-item">
+                <span class="t-steps-item__icon">4</span>
+                <div class="t-steps-item__content">
+                  <div class="t-steps-item__title">
+                    <span>UTC 授权时间窗</span>
+                    <span class="t-tag t-tag--warning">outside_time_window</span>
+                  </div>
+                  <p class="t-steps-item__desc">「当前 UTC 时间不在授权时间窗内，拒绝执行步骤」，半开区间 <code>[window_start, window_end)</code>。已批准步骤在执行前还会复核时间窗，过期则写入 <code>step.rejected</code>（原因仍为 <code>outside_time_window</code>）而不执行。</p>
+                </div>
+              </li>
+              <li class="t-steps-item t-steps-item--danger">
+                <span class="t-steps-item__icon">5</span>
+                <div class="t-steps-item__content">
+                  <div class="t-steps-item__title">
+                    <span>单次运行总额度</span>
+                    <span class="t-tag t-tag--danger">quota_exhausted</span>
+                  </div>
+                  <p class="t-steps-item__desc">「已达到单次运行最大批准步骤额度，终止运行」，同时追加 <code>run.stopped</code>（<code>budget_exhausted</code>）并取消该运行上下文。</p>
+                </div>
+              </li>
+              <li class="t-steps-item">
+                <span class="t-steps-item__icon">6</span>
+                <div class="t-steps-item__content">
+                  <div class="t-steps-item__title">
+                    <span>每分钟速率</span>
+                    <span class="t-tag t-tag--warning">rate_limited</span>
+                  </div>
+                  <p class="t-steps-item__desc">「已达到每分钟批准步骤速率上限，拒绝执行步骤」，仅拒绝当前步骤，不终止运行；速率按最近 1 分钟滑动窗口统计。</p>
+                </div>
+              </li>
+            </ol>
+          </div>
+        </div>
+
+        <div class="t-alert t-alert--info">
+          <span class="t-alert__icon">i</span>
+          <div class="t-alert__content">
+            <div class="t-alert__message">额度耗尽与 Kill switch 会终止整个运行；其余策略拒绝只停止当前步骤，运行继续并可由规划子代理发起自适应复测。已停止的运行拒绝新提案，审批接口按停止原因写入 <code>step.rejected</code>，不再执行。</div>
+          </div>
+        </div>
+      </section>
+
+      <section id="engine-mechanics" class="docs-section">
+        <div class="docs-section__head">
+          <h2 class="docs-section__title">执行器、遥测关联与规划子代理</h2>
+          <span class="t-tag t-tag--primary">核心引擎机制</span>
+        </div>
+
+        <div class="t-tabs" data-tab-group="mechanics" role="tablist">
+          <button class="t-tabs__nav-item is-active" type="button" data-tab-target="stub">执行器与 HMAC 归因</button>
+          <button class="t-tabs__nav-item" type="button" data-tab-target="correlation">遥测关联规则</button>
+          <button class="t-tabs__nav-item" type="button" data-tab-target="retest">自适应复测</button>
+          <button class="t-tabs__nav-item" type="button" data-tab-target="planner">规划子代理与 JSON 校验</button>
+        </div>
+
+        <div class="docs-tab-panel is-active" data-tab-panel="mechanics" data-panel-id="stub">
+          <div class="t-card">
+            <div class="t-card__header">
+              <h3 class="t-card__title">第一版执行器：StubExecutor</h3>
+              <span class="t-tag t-tag--success">无真实网络请求</span>
+            </div>
+            <div class="t-card__body">
+              <ul class="docs-list">
+                <li>不发起任何网络请求，只做输入校验、归因签名构造与自检，并返回确定性安全回执：<code>status</code> 固定为 <code>ok</code>、<code>simulated</code> 固定为 <code>true</code>、<code>elapsed_ms</code> 按动作固定为 <code>http_baseline=12</code>、<code>dns_baseline=4</code>、<code>tls_baseline=7</code>。</li>
+                <li>请求推导：<code>http_baseline</code> → <code>GET /</code>；<code>dns_baseline</code> → <code>DNS &lt;target&gt;</code>；<code>tls_baseline</code> → <code>TLS &lt;target&gt;</code>。</li>
+                <li>归因头（除运行 ID 与签名的必需头外，额外携带步骤 ID 与时间戳）：<code>X-Pentest-Run-ID</code>、<code>X-Pentest-Signature</code>、<code>X-Pentest-Step-ID</code>、<code>X-Pentest-Timestamp</code>（UTC RFC3339Nano）。</li>
+                <li>签名算法：以 <code>BAS_HMAC_SECRET</code> 为密钥的 HMAC-SHA256，对以下规范串计算并输出小写十六进制：</li>
+              </ul>
+              <div class="docs-codeblock">
+                <div class="docs-codeblock__bar">
+                  <span>text · HMAC-SHA256 规范串</span>
+                  <button class="t-button t-button--variant-text t-button--size-s" type="button" data-copy-btn>复制</button>
+                </div>
+                <pre><code>&lt;run_id&gt;\n&lt;step_id&gt;\n&lt;timestamp&gt;\n&lt;method&gt;\n&lt;path&gt;\n&lt;sha256(body) 十六进制&gt;</code></pre>
+              </div>
+              <p class="docs-p docs-muted">其中 <code>body</code> 为空时为其空字节串的 SHA-256。密钥只存在于进程内存，不写入任何事件、配置、日志、错误或界面。</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="docs-tab-panel" data-tab-panel="mechanics" data-panel-id="correlation">
+          <div class="docs-swatch-grid">
+            <div class="docs-swatch">
+              <span class="docs-swatch__dot" style="background:var(--cls-detected);"></span>
+              <div>
+                <strong>detected（已检出）</strong>
+                <div class="docs-muted">窗口内恰好命中 1 条警报 · <code>#199e70</code></div>
+              </div>
+            </div>
+            <div class="docs-swatch">
+              <span class="docs-swatch__dot" style="background:var(--cls-missed);"></span>
+              <div>
+                <strong>missed（漏检）</strong>
+                <div class="docs-muted">窗口内命中 0 条警报 · <code>#3987e5</code></div>
+              </div>
+            </div>
+            <div class="docs-swatch">
+              <span class="docs-swatch__dot" style="background:var(--cls-noisy);"></span>
+              <div>
+                <strong>noisy（告警噪声）</strong>
+                <div class="docs-muted">窗口内命中 2 条及以上警报 · <code>#d95926</code></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="t-card">
+            <div class="t-card__body">
+              <ul class="docs-list" style="margin:0;">
+                <li>运行创建时确定的关联窗口为 <code>[completed_at, completed_at + window]</code>（闭区间，默认 2 分钟，可通过 <code>correlation.window</code> 配置）。</li>
+                <li>关联器对每个已完成的步骤检查该运行下 <code>step_id</code> 匹配的遥测警报，按 <code>observed_at</code> 是否落入闭区间计数：0 条 → <code>missed</code>（漏检）；恰好 1 条 → <code>detected</code>（已检出）；2 条及以上 → <code>noisy</code>（告警噪声）。</li>
+                <li>每次分类变化都追加 <code>telemetry.correlated</code>；重复导入同一 <code>run_id + alert_id</code> 会返回「已存在」且不再追加事件。</li>
+                <li><code>step_id</code> 为空的遥测导入作为背景警报，只参与覆盖统计中的 <code>background_alerts</code>，不影响步骤分类。</li>
+                <li><code>findings</code> 投影只收录 <code>missed</code> 与 <code>noisy</code> 两类缺口，并附中文说明（「未检测到关联警报（检测缺口）」或「命中多条关联警报（告警噪声）」）；<code>coverage</code> 统计 <code>detected</code>、<code>missed</code>、<code>noisy</code>、<code>total</code> 与 <code>background_alerts</code>。</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+
+        <div class="docs-tab-panel" data-tab-panel="mechanics" data-panel-id="retest">
+          <div class="t-card">
+            <div class="t-card__header">
+              <h3 class="t-card__title">自适应复测机制</h3>
+              <span class="t-tag t-tag--primary">链深 ≤ 2 · 单次运行修订 ≤ 4</span>
+            </div>
+            <div class="t-card__body">
+              <ul class="docs-list" style="margin:0;">
+                <li>当步骤被策略拒绝（因 <code>kill_switch</code>、<code>quota_exhausted</code>、<code>run_stopped</code> 终止的除外），或步骤完成但回执状态不为 <code>ok</code> 时，引擎会调度规划子代理生成修订提案。</li>
+                <li>修订提案必须更换基线类型（<code>action</code> 与失败步骤不同），并通过 <code>revises_step_id</code> 指向被修订步骤，形成可视化的复测链条。</li>
+                <li>限制：单条修订链最大深度为 2；单次运行最多产生 4 条修订提案。</li>
+                <li>规划子代理输入包含运行摘要、剩余额度、最近 10 条已拒绝或已完成步骤，以及可选的 <code>retest</code> 修订提示。首次规划输出 1 到 3 条提案，修订规划必须且只能输出 1 条。</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+
+        <div class="docs-tab-panel" data-tab-panel="mechanics" data-panel-id="planner">
+          <div class="t-card">
+            <div class="t-card__header">
+              <h3 class="t-card__title">规划子代理与严格 JSON Schema 校验</h3>
+              <span class="t-tag t-tag--warning">DeepSeek OpenAI 兼容协议</span>
+            </div>
+            <div class="t-card__body">
+              <ul class="docs-list" style="margin:0;">
+                <li>模型提供方抽象为 <code>internal/llm.Provider</code>；生产实现为 DeepSeek OpenAI 兼容客户端，请求 <code>POST {base}/chat/completions</code>，启用 <code>response_format: {"type":"json_object"}</code>，<code>Authorization: Bearer &lt;DEEPSEEK_API_KEY&gt;</code> 仅进请求头。</li>
+                <li>输出必须通过严格 JSON Schema 校验：允许字段仅为 <code>proposals</code> 数组，每项仅允许 <code>action</code>、<code>target</code>、<code>rationale</code>、<code>expected_signals</code>，其中 <code>action</code> 只能为三种基线类型；校验器拒绝未知字段、重复字段、尾随内容、类型不符、枚举越界、长度或数量超限、嵌套过深等，并返回中文错误。</li>
+                <li>规划器提示词明确禁止脚本、命令、原始请求体、请求头、攻击载荷或任何漏洞利用内容，且目标只能是授权范围内的域名或 IP 字面量。</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="api" class="docs-section">
+        <div class="docs-section__head">
+          <h2 class="docs-section__title">gRPC 与 HTTP API / SSE</h2>
+          <span class="t-tag t-tag--default">仅监听回环地址</span>
+        </div>
+
+        <div class="t-card" style="margin-bottom:18px;">
+          <div class="t-card__header">
+            <h3 class="t-card__title">gRPC 接口 · <code>engine.v1.Engine</code></h3>
+            <span class="t-tag t-tag--default">proto/engine/v1/engine.proto</span>
+          </div>
+          <div class="t-card__body">
+            <ul class="docs-list">
+              <li><code>ListRuns</code>、<code>CreateRun</code>、<code>GetRun</code>、<code>ListSteps</code></li>
+              <li><code>ApproveStep</code>、<code>PlanRun</code></li>
+              <li><code>ImportTelemetry</code></li>
+              <li><code>TriggerKillSwitch</code>（必须显式传入 <code>confirmed=true</code>，指定 <code>run_id</code> 终止单个运行，留空终止全部活跃运行并激活全局 Kill switch）</li>
+              <li><code>StreamEvents</code>（服务端流，可按 <code>run_id</code> 过滤）</li>
+              <li><code>GetTimeline</code>、<code>GetFindings</code>、<code>GetCoverage</code>、<code>GetStatus</code></li>
+            </ul>
+            <p class="docs-p docs-muted" style="margin:0;">
+              错误统一映射为 gRPC 状态码并附带中文消息：运行/步骤不存在为 <code>NotFound</code>，已终止运行或 Kill switch 拒绝新请求为 <code>FailedPrecondition</code>，参数校验失败为 <code>InvalidArgument</code>，事件流版本冲突为 <code>Aborted</code>，超时为 <code>DeadlineExceeded</code>，取消为 <code>Canceled</code>。
+            </p>
+          </div>
+        </div>
+
+        <h3 class="docs-h3">HTTP API 与 SSE（Gin 控制面）</h3>
+        <p class="docs-p">
+          Gin 控制面仅监听回环地址（默认 <code>127.0.0.1:8080</code>），由 <code>serve</code> 通过内部 gRPC 客户端调用核心引擎。所有接口使用统一中文 JSON 信封：成功返回 <code>{"ok":true,"message":"中文提示","data":...}</code>，失败返回 <code>{"ok":false,"code":"错误码","message":"中文错误"}</code>。
+        </p>
+
+        <div class="t-table-wrap">
+          <table class="t-table">
+            <thead>
+              <tr>
+                <th>方法与路径</th>
+                <th>说明</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td><code>GET /api/v1/status</code></td><td>服务状态、Kill switch 状态、活跃运行数、引擎版本</td></tr>
+              <tr><td><code>GET /api/v1/runs</code></td><td>运行列表</td></tr>
+              <tr><td><code>POST /api/v1/runs</code></td><td>创建授权运行</td></tr>
+              <tr><td><code>GET /api/v1/runs/{id}</code></td><td>运行详情</td></tr>
+              <tr><td><code>GET /api/v1/runs/{id}/steps</code></td><td>运行下步骤、闸门判定、回执与关联结果</td></tr>
+              <tr><td><code>POST /api/v1/runs/{id}/steps/{step_id}/approve</code></td><td>触发或重放步骤审批</td></tr>
+              <tr><td><code>POST /api/v1/runs/{id}/plan</code></td><td>手动触发规划子代理</td></tr>
+              <tr><td><code>POST /api/v1/telemetry</code></td><td>导入遥测警报</td></tr>
+              <tr><td><code>POST /api/v1/kill-switch</code></td><td>触发 Kill switch（<code>{"run_id":"...","confirmed":true}</code>，<code>run_id</code> 留空表示全局）</td></tr>
+              <tr><td><code>GET /api/v1/events</code></td><td>SSE 实时事件流，支持 <code>run_id</code> 查询参数过滤；先发送 <code>event: ready</code>，随后推送 <code>event: engine-event</code>，每 15 秒发送心跳</td></tr>
+              <tr><td><code>GET /api/v1/projections/{timeline|findings|coverage}</code></td><td>投影数据，支持 <code>run_id</code> 查询参数</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <p class="docs-p docs-muted" style="margin-top:12px;">
+          错误映射：<code>InvalidArgument</code> → 400 <code>invalid_argument</code>，<code>NotFound</code> → 404 <code>not_found</code>，<code>FailedPrecondition</code> / <code>Aborted</code> → 409，<code>Unavailable</code> → 503，<code>DeadlineExceeded</code> → 504，<code>Canceled</code> → 499。请求体限制为 2 MiB。未匹配的 <code>/api/</code> 路径返回 404 中文 JSON；其余路径服务内嵌前端产物，前端路由回退到 <code>index.html</code>；<code>assets/</code> 下带内容哈希的静态资源返回一年 <code>immutable</code> 缓存头，入口页返回 <code>no-cache</code>。
+        </p>
+      </section>
+
+      <section id="console" class="docs-section">
+        <div class="docs-section__head">
+          <h2 class="docs-section__title">管理界面与验收截图</h2>
+          <span class="t-tag t-tag--success">11 张本地验收实拍</span>
+        </div>
+
+        <p class="docs-p">
+          Vue 3 单页应用（<code>web/</code>）构建产物通过 <code>//go:embed all:dist</code> 内嵌进 Go 二进制，不依赖任何外部 CDN 或在线字体。界面采用墨黑、朱红与金色的原创中文视觉体系，分类色板为 detected <code>#199e70</code>、missed <code>#3987e5</code>、noisy <code>#d95926</code>。界面通过 SSE 接收实时领域事件并在 Kill switch 触发后显示已终止状态。
+        </p>
+
+        <div class="docs-grid-3" style="margin-bottom:20px;">
+          <div class="t-card"><div class="t-card__body"><strong><code>/</code> 仪表盘</strong><p class="docs-muted" style="margin:6px 0 0;">运行列表与筛选、状态徽标、覆盖统计、额度使用、实时事件脉搏、新建授权运行弹窗。</p></div></div>
+          <div class="t-card"><div class="t-card__body"><strong><code>/runs/:id</code> 运行详情</strong><p class="docs-muted" style="margin:6px 0 0;">提案 → 批准 → 执行回执 → 关联结果的时间线，自适应复测链条可视化、步骤抽屉、审批与触发规划、遥测导入。</p></div></div>
+          <div class="t-card"><div class="t-card__body"><strong><code>/findings</code> · <code>/coverage</code> · <code>/control</code></strong><p class="docs-muted" style="margin:6px 0 0;"><code>missed</code> 与 <code>noisy</code> 检测缺口、三类覆盖统计与占比条、全局或按运行触发 Kill switch 与确认弹窗。</p></div></div>
+        </div>
+
+        <p class="docs-p docs-muted">
+          以下截图取自一次完整的本地验收会话（SQLite 事件库、<code>http://127.0.0.1:18080</code> 控制台、<code>DEEPSEEK_BASE_URL</code> 指向本地 OpenAI 兼容 mock 服务，未使用真实 DeepSeek 密钥对外请求），文件位于 <code>docs/screenshots/</code>，点击任意截图可进入全屏灯箱浏览：
+        </p>
+
+        <div class="t-tabs" data-tab-group="screenshots" role="tablist">
+          <button class="t-tabs__nav-item is-active" type="button" data-tab-target="all">全部截图 (11)</button>
+          <button class="t-tabs__nav-item" type="button" data-tab-target="runs">指挥台与运行追踪 (4)</button>
+          <button class="t-tabs__nav-item" type="button" data-tab-target="telemetry">检测缺口与覆盖 (2)</button>
+          <button class="t-tabs__nav-item" type="button" data-tab-target="kill">Kill Switch 熔断演练 (5)</button>
+        </div>
+
+        <div class="docs-gallery">
+          <article class="docs-shot" data-category="runs" data-src="./screenshots/01-dashboard.png" data-title="01-dashboard.png" data-desc="仪表盘总览：进行中运行、已批准/检测缺口/告警噪声统计、授权运行列表、遥测覆盖总览与最新检测缺口">
+            <div class="docs-shot__thumb"><img src="./screenshots/01-dashboard.png" alt="01-dashboard.png" loading="lazy" /></div>
+            <div class="docs-shot__meta">
+              <div class="docs-shot__head"><span class="docs-shot__name">01-dashboard.png</span><span class="t-tag t-tag--primary">仪表盘</span></div>
+              <p class="docs-shot__desc">仪表盘总览：进行中运行、已批准/检测缺口/告警噪声统计、授权运行列表、遥测覆盖总览与最新检测缺口</p>
+            </div>
+          </article>
+
+          <article class="docs-shot" data-category="runs" data-src="./screenshots/02-run-detail-retest-chain.png" data-title="02-run-detail-retest-chain.png" data-desc="运行详情与自适应复测链条：越界步骤被拒绝后触发不同基线动作修订，链条最深 2 层">
+            <div class="docs-shot__thumb"><img src="./screenshots/02-run-detail-retest-chain.png" alt="02-run-detail-retest-chain.png" loading="lazy" /></div>
+            <div class="docs-shot__meta">
+              <div class="docs-shot__head"><span class="docs-shot__name">02-run-detail-retest-chain.png</span><span class="t-tag t-tag--primary">复测链条</span></div>
+              <p class="docs-shot__desc">运行详情与自适应复测链条：越界步骤被拒绝后触发不同基线动作修订，链条最深 2 层</p>
+            </div>
+          </article>
+
+          <article class="docs-shot" data-category="runs" data-src="./screenshots/03-run-detail-timeline-ledger.png" data-title="03-run-detail-timeline-ledger.png" data-desc="运行时间线与步骤台账：按流版本排序的事件日志、闸门判定、桩回执与关联分类">
+            <div class="docs-shot__thumb"><img src="./screenshots/03-run-detail-timeline-ledger.png" alt="03-run-detail-timeline-ledger.png" loading="lazy" /></div>
+            <div class="docs-shot__meta">
+              <div class="docs-shot__head"><span class="docs-shot__name">03-run-detail-timeline-ledger.png</span><span class="t-tag t-tag--primary">时间线</span></div>
+              <p class="docs-shot__desc">运行时间线与步骤台账：按流版本排序的事件日志、闸门判定、桩回执与关联分类</p>
+            </div>
+          </article>
+
+          <article class="docs-shot" data-category="runs" data-src="./screenshots/04-step-drawer.png" data-title="04-step-drawer.png" data-desc="步骤抽屉：提案字段、策略闸门判定、安全桩回执与遥测关联结果">
+            <div class="docs-shot__thumb"><img src="./screenshots/04-step-drawer.png" alt="04-step-drawer.png" loading="lazy" /></div>
+            <div class="docs-shot__meta">
+              <div class="docs-shot__head"><span class="docs-shot__name">04-step-drawer.png</span><span class="t-tag t-tag--primary">步骤抽屉</span></div>
+              <p class="docs-shot__desc">步骤抽屉：提案字段、策略闸门判定、安全桩回执与遥测关联结果</p>
+            </div>
+          </article>
+
+          <article class="docs-shot" data-category="telemetry" data-src="./screenshots/05-findings.png" data-title="05-findings.png" data-desc="检测缺口：missed 漏检与 noisy 告警噪声发现列表">
+            <div class="docs-shot__thumb"><img src="./screenshots/05-findings.png" alt="05-findings.png" loading="lazy" /></div>
+            <div class="docs-shot__meta">
+              <div class="docs-shot__head"><span class="docs-shot__name">05-findings.png</span><span class="t-tag t-tag--warning">检测缺口</span></div>
+              <p class="docs-shot__desc">检测缺口：<code>missed</code> 漏检与 <code>noisy</code> 告警噪声发现列表</p>
+            </div>
+          </article>
+
+          <article class="docs-shot" data-category="telemetry" data-src="./screenshots/06-coverage.png" data-title="06-coverage.png" data-desc="遥测覆盖：三类关联分布、背景警报与各运行覆盖明细">
+            <div class="docs-shot__thumb"><img src="./screenshots/06-coverage.png" alt="06-coverage.png" loading="lazy" /></div>
+            <div class="docs-shot__meta">
+              <div class="docs-shot__head"><span class="docs-shot__name">06-coverage.png</span><span class="t-tag t-tag--success">遥测覆盖</span></div>
+              <p class="docs-shot__desc">遥测覆盖：三类关联分布、背景警报与各运行覆盖明细</p>
+            </div>
+          </article>
+
+          <article class="docs-shot" data-category="kill" data-src="./screenshots/07-control-kill-switch-standby.png" data-title="07-control-kill-switch-standby.png" data-desc="终止控制：Kill switch 待命状态与运行状态列表">
+            <div class="docs-shot__thumb"><img src="./screenshots/07-control-kill-switch-standby.png" alt="07-control-kill-switch-standby.png" loading="lazy" /></div>
+            <div class="docs-shot__meta">
+              <div class="docs-shot__head"><span class="docs-shot__name">07-control-kill-switch-standby.png</span><span class="t-tag t-tag--default">待命状态</span></div>
+              <p class="docs-shot__desc">终止控制：Kill switch 待命状态与运行状态列表</p>
+            </div>
+          </article>
+
+          <article class="docs-shot" data-category="kill" data-src="./screenshots/08-kill-switch-confirm-modal.png" data-title="08-kill-switch-confirm-modal.png" data-desc="全局 Kill switch 确认弹窗：需勾选确认后按钮才可用">
+            <div class="docs-shot__thumb"><img src="./screenshots/08-kill-switch-confirm-modal.png" alt="08-kill-switch-confirm-modal.png" loading="lazy" /></div>
+            <div class="docs-shot__meta">
+              <div class="docs-shot__head"><span class="docs-shot__name">08-kill-switch-confirm-modal.png</span><span class="t-tag t-tag--warning">二次确认</span></div>
+              <p class="docs-shot__desc">全局 Kill switch 确认弹窗：需勾选确认后按钮才可用</p>
+            </div>
+          </article>
+
+          <article class="docs-shot" data-category="kill" data-src="./screenshots/09-control-kill-switch-triggered.png" data-title="09-control-kill-switch-triggered.png" data-desc="Kill switch 已触发：全部运行已终止、活跃运行 0 个、实时事件脉搏显示 run.stopped(kill_switch)">
+            <div class="docs-shot__thumb"><img src="./screenshots/09-control-kill-switch-triggered.png" alt="09-control-kill-switch-triggered.png" loading="lazy" /></div>
+            <div class="docs-shot__meta">
+              <div class="docs-shot__head"><span class="docs-shot__name">09-control-kill-switch-triggered.png</span><span class="t-tag t-tag--danger">全局熔断</span></div>
+              <p class="docs-shot__desc">Kill switch 已触发：全部运行已终止、活跃运行 0 个、实时事件脉搏显示 <code>run.stopped(kill_switch)</code></p>
+            </div>
+          </article>
+
+          <article class="docs-shot" data-category="kill" data-src="./screenshots/10-dashboard-after-kill.png" data-title="10-dashboard-after-kill.png" data-desc="Kill switch 触发后的仪表盘：冻结提示、新建授权运行按钮禁用与所有运行已终止">
+            <div class="docs-shot__thumb"><img src="./screenshots/10-dashboard-after-kill.png" alt="10-dashboard-after-kill.png" loading="lazy" /></div>
+            <div class="docs-shot__meta">
+              <div class="docs-shot__head"><span class="docs-shot__name">10-dashboard-after-kill.png</span><span class="t-tag t-tag--danger">冻结状态</span></div>
+              <p class="docs-shot__desc">Kill switch 触发后的仪表盘：冻结提示、新建授权运行按钮禁用与所有运行已终止</p>
+            </div>
+          </article>
+
+          <article class="docs-shot" data-category="kill" data-src="./screenshots/11-run-detail-stopped.png" data-title="11-run-detail-stopped.png" data-desc="已终止运行详情：终止横幅、失效关闭提示与已保留的历史步骤/关联结果">
+            <div class="docs-shot__thumb"><img src="./screenshots/11-run-detail-stopped.png" alt="11-run-detail-stopped.png" loading="lazy" /></div>
+            <div class="docs-shot__meta">
+              <div class="docs-shot__head"><span class="docs-shot__name">11-run-detail-stopped.png</span><span class="t-tag t-tag--danger">已终止</span></div>
+              <p class="docs-shot__desc">已终止运行详情：终止横幅、失效关闭提示与已保留的历史步骤/关联结果</p>
+            </div>
+          </article>
+        </div>
+
+        <h3 class="docs-h3">重新构建前端</h3>
+        <p class="docs-p">仓库已包含构建产物 <code>web/dist</code>，无需 Node.js 即可直接 <code>go build</code>。如需修改前端：</p>
+        <div class="docs-codeblock">
+          <div class="docs-codeblock__bar">
+            <span>bash · 重新构建前端产物</span>
+            <button class="t-button t-button--variant-text t-button--size-s" type="button" data-copy-btn>复制</button>
+          </div>
+          <pre><code>cd web
+npm ci
+npm run build</code></pre>
+        </div>
+        <p class="docs-p docs-muted"><code>npm run build</code> 会执行 <code>vite build</code>，随后由 <code>postbuild</code> 脚本 <code>node scripts/clean-dist.mjs</code> 清理产物中的注释标记。构建完成后回到仓库根目录重新编译 Go 程序即可内嵌最新产物。</p>
+      </section>
+
+      <section id="verification" class="docs-section">
+        <div class="docs-section__head">
+          <h2 class="docs-section__title">测试、验收与已知限制</h2>
+          <span class="t-tag t-tag--success">12 个测试包全部 PASS</span>
+        </div>
+
+        <div class="docs-codeblock">
+          <div class="docs-codeblock__bar">
+            <span>bash · 构建与静态检查验证</span>
+            <button class="t-button t-button--variant-text t-button--size-s" type="button" data-copy-btn>复制</button>
+          </div>
+          <pre><code>go build ./...
+go vet ./...
+go test -race ./...</code></pre>
+        </div>
+
+        <div class="docs-grid-2">
+          <div class="t-card">
+            <div class="t-card__header">
+              <h3 class="t-card__title">验收结果摘要（2026-12-26）</h3>
+              <span class="t-tag t-tag--success">本地完整验收</span>
+            </div>
+            <div class="t-card__body">
+              <ul class="docs-list" style="margin:0;">
+                <li><code>gofmt -l cmd internal web</code>：无输出；<code>go build ./...</code> 与 <code>go vet ./...</code> 均退出码 0、无告警。</li>
+                <li><code>go test -race -count=1 ./...</code>：退出码 0；共 12 个测试包全部 <code>ok</code>。</li>
+                <li>缺少必需环境变量时 <code>go run ./cmd/engine serve</code> 输出「错误：启动被拒绝：缺少必需环境变量 DEEPSEEK_API_KEY」并以状态码 1 退出。</li>
+                <li><code>go run ./cmd/replay --config ... --compare http://127.0.0.1:18080 &lt;run_id&gt;</code> 输出「比对通过：重放结果与在线投影完全一致（timeline、findings、coverage）」；实测运行含 <code>run.stopped(kill_switch)</code> 共 21 条事件、3 个已关联步骤与 1 条背景警报。</li>
+                <li>越界、过期、超额度提案分别以 <code>target_not_allowed</code>、<code>outside_time_window</code>、<code>quota_exhausted</code> 拒绝；遥测导入 0/1/2 条分别得到 <code>missed</code>/<code>detected</code>/<code>noisy</code>，重复导入返回「警报已存在，忽略重复导入」。</li>
+                <li>按运行与全局 Kill switch 均生效：终止后返回 409 并取消在途执行，控制台顶栏、侧栏与页面同步展示已触发/已终止状态。</li>
+              </ul>
+            </div>
+          </div>
+
+          <div class="t-card">
+            <div class="t-card__header">
+              <h3 class="t-card__title">已知限制</h3>
+              <span class="t-tag t-tag--warning">边界声明</span>
+            </div>
+            <div class="t-card__body">
+              <ul class="docs-list" style="margin:0;">
+                <li>执行器仅为安全桩，不执行任何真实网络探测；真实执行器不在本项目范围内。</li>
+                <li>仅支持三种声明式基线动作，规划器与命令服务都会拒绝其他动作类型或多余字段。</li>
+                <li>仅监听回环地址且无鉴权，不应暴露到不可信网络。</li>
+                <li>不提供离线演示模式或自动降级；<code>serve</code> 缺少必需环境变量时拒绝启动。</li>
+                <li>PostgreSQL 驱动已实现，使用前需自行提供可用实例与连接串并执行 <code>migrations/postgres/001_events.sql</code>；默认配置与端到端验证使用 SQLite。</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <footer class="docs-footer">
+        <span>哪吒网络安全红队 · 授权红队指挥控制台（授权之内，步步留痕）</span>
+        <span>文档界面基于 TDesign 设计规范构建 · 纯本地静态 HTML + CSS + JS，无外部 CDN 依赖</span>
+      </footer>
+    </main>
+
+    <aside class="docs-toc" aria-label="本页目录">
+      <div class="docs-toc__title">本页目录</div>
+      <ul class="docs-toc__list">
+        <li><a class="docs-toc__link is-active" href="#overview">项目总览</a></li>
+        <li><a class="docs-toc__link" href="#redlines">范围红线</a></li>
+        <li><a class="docs-toc__link" href="#quickstart">快速开始</a></li>
+        <li><a class="docs-toc__link" href="#config">配置说明</a></li>
+        <li><a class="docs-toc__link" href="#architecture">架构概览与目录</a></li>
+        <li><a class="docs-toc__link" href="#events">领域事件目录</a></li>
+        <li><a class="docs-toc__link" href="#policy-gate">策略闸门</a></li>
+        <li><a class="docs-toc__link" href="#engine-mechanics">执行、关联与规划</a></li>
+        <li><a class="docs-toc__link" href="#api">gRPC 与 HTTP API</a></li>
+        <li><a class="docs-toc__link" href="#console">管理界面与截图</a></li>
+        <li><a class="docs-toc__link" href="#verification">测试、验收与限制</a></li>
+      </ul>
+    </aside>
+  </div>
+
+  <div id="lightbox-backdrop" class="t-dialog-backdrop" role="dialog" aria-modal="true" aria-labelledby="lightbox-title">
+    <div class="t-dialog">
+      <div class="t-dialog__header">
+        <h3 id="lightbox-title" class="t-dialog__title">截图预览</h3>
+        <button id="lightbox-close" class="t-button t-button--variant-text" type="button">关闭 (Esc)</button>
+      </div>
+      <div class="t-dialog__body">
+        <img id="lightbox-img" class="docs-lightbox-img" src="" alt="" />
+        <p id="lightbox-desc" class="docs-lightbox-desc"></p>
+      </div>
+      <div class="t-dialog__footer">
+        <span id="lightbox-counter" class="docs-muted">1 / 11</span>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <button id="lightbox-prev" class="t-button t-button--variant-outline" type="button">← 上一张</button>
+          <button id="lightbox-next" class="t-button t-button--variant-outline" type="button">下一张 →</button>
+          <a id="lightbox-open-raw" class="t-button t-button--theme-primary" href="#" target="_blank" rel="noopener">新窗口打开原图</a>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="docs-toast" class="t-message-toast" role="status" aria-live="polite">
+    <span id="docs-toast-text"></span>
+  </div>
+
+  <script src="./scripts/docs.js"></script>
+</body>
+</html>
