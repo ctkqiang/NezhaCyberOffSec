@@ -35,6 +35,7 @@ import (
 	"nezha_cyber_offsec/internal/llm"
 	"nezha_cyber_offsec/internal/projections"
 	"nezha_cyber_offsec/internal/runners"
+	"nezha_cyber_offsec/internal/toolbox"
 )
 
 func main() {
@@ -157,23 +158,55 @@ func runServe(args []string) error {
 	eventBus := bus.New()
 	defer eventBus.Close()
 	projectionRegistry := projections.NewRegistry()
-	executor := runners.NewStubExecutor([]byte(hmacSecret), time.Now)
+	var inventory *toolbox.Inventory
+	if cfg.Executor.Mode == config.ExecutorModeReal {
+		discoverer := toolbox.NewDiscoverer(toolbox.DefaultRegistry(), time.Now, 5*time.Second)
+		discoverer.ExtraDirs = toolbox.DefaultExtraDirs()
+		inventory, err = discoverer.Scan(context.Background())
+		if err != nil {
+			return fmt.Errorf("启动被拒绝：工具环境盘点失败：%w", err)
+		}
+		foundCount := len(inventory.Found)
+		missing := inventory.MissingTools(toolbox.DefaultRegistry())
+		fmt.Printf("真实执行模式：工具盘点完成（已定位 %d 个工具，缺失 %d 个）\n", foundCount, len(missing))
+		if len(missing) > 0 {
+			fmt.Printf("缺失工具：%s\n", strings.Join(missing, "、"))
+			if cfg.Executor.AutoProvision {
+				fmt.Println("缺失工具将在步骤执行时按需自动安装到运行级临时前缀，运行结束后删除")
+			}
+		}
+	}
+	var allowedActions []string
+	if cfg.Executor.Mode == config.ExecutorModeReal {
+		allowedActions = toolbox.DefaultRegistry().CapabilityNames()
+	}
 	service := app.NewService(app.ServiceOptions{
 		Store:                    store,
 		Bus:                      eventBus,
 		Now:                      time.Now,
 		DefaultMaxSteps:          cfg.Policy.MaxStepsPerRun,
 		DefaultMaxStepsPerMinute: cfg.Policy.MaxStepsPerMinute,
+		AllowedActions:           allowedActions,
 	})
 	engine := app.NewEngine(app.EngineOptions{
 		Service:           service,
 		Bus:               eventBus,
 		Projections:       projectionRegistry,
 		Planner:           planner.New(llmClient),
-		Executor:          executor,
+		Executor:          runners.NewStubExecutor([]byte(hmacSecret), time.Now),
 		CorrelationWindow: cfg.Correlation.WindowDuration,
 		Now:               time.Now,
 		Logger:            slog.Default(),
+
+		Mode:               cfg.Executor.Mode,
+		Secret:             []byte(hmacSecret),
+		Inventory:          inventory,
+		ArtifactDir:        cfg.Executor.ArtifactDir,
+		Wordlist:           cfg.Executor.Wordlist,
+		ToolPrefixBase:     cfg.Executor.ToolPrefix,
+		AutoProvision:      cfg.Executor.AutoProvision,
+		AutoConfirmExploit: cfg.Exploitation.AutoConfirm,
+		ExecutionTimeout:   cfg.Executor.TimeoutDuration,
 	})
 	if err := engine.Start(context.Background()); err != nil {
 		return fmt.Errorf("启动核心引擎失败：%w", err)
