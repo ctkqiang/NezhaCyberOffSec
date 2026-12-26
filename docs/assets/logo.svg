@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="160" height="160" viewBox="0 0 160 160" fill="none" role="img" aria-label="哪吒网络安全红队徽记">
+  <defs>
+    <radialGradient id="bg-medallion" cx="50%" cy="42%" r="62%">
+      <stop offset="0%" stop-color="#241926" />
+      <stop offset="58%" stop-color="#15111b" />
+      <stop offset="100%" stop-color="#0c0910" />
+    </radialGradient>
+    <radialGradient id="ambient-glow" cx="50%" cy="54%" r="44%">
+      <stop offset="0%" stop-color="#ff6a4d" stop-opacity="0.28" />
+      <stop offset="60%" stop-color="#c9371e" stop-opacity="0.08" />
+      <stop offset="100%" stop-color="#c9371e" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="border-gold" x1="14" y1="14" x2="146" y2="146" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f0d39c" stop-opacity="0.65" />
+      <stop offset="50%" stop-color="#e2b25c" stop-opacity="0.32" />
+      <stop offset="100%" stop-color="#b8321c" stop-opacity="0.6" />
+    </linearGradient>
+    <linearGradient id="flame" x1="20" y1="10" x2="44" y2="54" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffb24d" />
+      <stop offset="48%" stop-color="#ff6a4d" />
+      <stop offset="100%" stop-color="#c9371e" />
+    </linearGradient>
+    <linearGradient id="ring" x1="6" y1="6" x2="58" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f0d39c" />
+      <stop offset="55%" stop-color="#e2b25c" />
+      <stop offset="100%" stop-color="#b8321c" />
+    </linearGradient>
+    <radialGradient id="core" cx="0.5" cy="0.45" r="0.6">
+      <stop offset="0%" stop-color="#fff3d6" />
+      <stop offset="100%" stop-color="#e2b25c" />
+    </radialGradient>
+    <filter id="soft-glow" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur stdDeviation="1.4" result="blur" />
+      <feMerge>
+        <feMergeNode in="blur" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
+  </defs>
+
+  <rect x="6" y="6" width="148" height="148" rx="34" fill="url(#bg-medallion)" stroke="url(#border-gold)" stroke-width="1.6" />
+  <rect x="12" y="12" width="136" height="136" rx="28" stroke="#f0d39c" stroke-opacity="0.1" stroke-width="1" />
+  <circle cx="80" cy="80" r="64" fill="url(#ambient-glow)" />
+
+  <g stroke="#f0d39c" stroke-opacity="0.22" stroke-width="1.2" stroke-linecap="round">
+    <line x1="80" y1="18" x2="80" y2="23" />
+    <line x1="80" y1="137" x2="80" y2="142" />
+    <line x1="18" y1="80" x2="23" y2="80" />
+    <line x1="137" y1="80" x2="142" y2="80" />
+  </g>
+
+  <g transform="translate(16, 16) scale(2)">
+    <circle cx="32" cy="32" r="28" stroke="#f0d39c" stroke-opacity="0.16" stroke-width="1.2" />
+    <circle
+      cx="32"
+      cy="32"
+      r="27"
+      stroke="url(#ring)"
+      stroke-width="2.2"
+      stroke-linecap="round"
+      stroke-dasharray="128 42"
+      transform="rotate(-48 32 32)"
+    />
+    <path
+      d="M32 9C36.5 17 46 23 44.5 34C43.6 41.5 38.8 47 32 52.5C25.2 47 20.4 41.5 19.5 34C18 23 27.5 17 32 9Z"
+      fill="url(#flame)"
+      filter="url(#soft-glow)"
+    />
+    <path
+      d="M32 25.5C34.8 30 38.2 32.4 37.5 38C37 42 34.8 45 32 47.6C29.2 45 27 42 26.5 38C25.8 32.4 29.2 30 32 25.5Z"
+      fill="#17131d"
+      fill-opacity="0.9"
+    />
+    <circle cx="32" cy="37.5" r="3.2" fill="url(#core)" />
+    <path
+      d="M13.5 43.5C18 47.6 24.4 50.4 32 50.4C39.6 50.4 46 47.6 50.5 43.5"
+      stroke="#f0d39c"
+      stroke-opacity="0.52"
+      stroke-width="1.6"
+      stroke-linecap="round"
+    />
+  </g>
+</svg>
