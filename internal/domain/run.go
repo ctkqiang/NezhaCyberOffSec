@@ -1,0 +1,229 @@
+package domain
+
+import (
+	"encoding/json"
+	"fmt"
+	"time"
+
+	"nezha_cyber_offsec/internal/eventstore"
+)
+
+type TelemetryAlert struct {
+	AlertID    string
+	StepID     string
+	ObservedAt time.Time
+	Source     string
+	Rule       string
+	Message    string
+}
+
+type Correlation struct {
+	AlertIDs       []string
+	Classification string
+	Window         Window
+	CorrelatedAt   time.Time
+}
+
+type Step struct {
+	StepID          string
+	ProposalID      string
+	Agent           string
+	Action          string
+	Target          string
+	Rationale       string
+	ExpectedSignals []string
+	ProposedAt      time.Time
+	RevisesStepID   string
+	Status          string
+	ApprovedAt      time.Time
+	Gate            GateSummary
+	RejectedAt      time.Time
+	ReasonCode      string
+	ReasonZh        string
+	CompletedAt     time.Time
+	Receipt         *Receipt
+	Correlation     *Correlation
+}
+
+type Run struct {
+	ID           string
+	EngagementID string
+	Scope        ScopeSnapshot
+	CreatedAt    time.Time
+	Steps        map[string]*Step
+	StepOrder    []string
+	Approvals    []time.Time
+	Alerts       map[string]TelemetryAlert
+	AlertOrder   []string
+	Stopped      bool
+	StopReason   string
+	StoppedAt    time.Time
+}
+
+func NewRun() *Run {
+	return &Run{
+		Steps:  make(map[string]*Step),
+		Alerts: make(map[string]TelemetryAlert),
+	}
+}
+
+func toUTC(t time.Time) time.Time {
+	return t.UTC()
+}
+
+func unmarshalPayload[T any](ev eventstore.Event) (T, error) {
+	var out T
+	if err := json.Unmarshal(ev.Payload, &out); err != nil {
+		return out, fmt.Errorf("解析事件 %s 载荷失败：%w", ev.Type, err)
+	}
+	return out, nil
+}
+
+func (r *Run) ApprovedCount() int {
+	return len(r.Approvals)
+}
+
+func (r *Run) Apply(ev eventstore.Event) error {
+	switch ev.Type {
+	case EventRunCreated:
+		payload, err := unmarshalPayload[RunCreated](ev)
+		if err != nil {
+			return err
+		}
+		r.ID = payload.RunID
+		r.EngagementID = payload.EngagementID
+		scope := payload.Scope
+		scope.Allowlist = append([]string(nil), scope.Allowlist...)
+		scope.Window = Window{Start: toUTC(scope.Window.Start), End: toUTC(scope.Window.End)}
+		scope.VerifiedAt = toUTC(scope.VerifiedAt)
+		r.Scope = scope
+		r.CreatedAt = toUTC(payload.CreatedAt)
+	case EventStepProposed:
+		payload, err := unmarshalPayload[StepProposed](ev)
+		if err != nil {
+			return err
+		}
+		if _, exists := r.Steps[payload.StepID]; exists {
+			return fmt.Errorf("重复的步骤标识：%s", payload.StepID)
+		}
+		step := &Step{
+			StepID:          payload.StepID,
+			ProposalID:      payload.ProposalID,
+			Agent:           payload.Agent,
+			Action:          payload.Action,
+			Target:          payload.Target,
+			Rationale:       payload.Rationale,
+			ExpectedSignals: append([]string(nil), payload.ExpectedSignals...),
+			ProposedAt:      toUTC(payload.ProposedAt),
+			RevisesStepID:   payload.RevisesStepID,
+			Status:          StepStatusProposed,
+		}
+		r.Steps[payload.StepID] = step
+		r.StepOrder = append(r.StepOrder, payload.StepID)
+	case EventStepApproved:
+		payload, err := unmarshalPayload[StepApproved](ev)
+		if err != nil {
+			return err
+		}
+		step, ok := r.Steps[payload.StepID]
+		if !ok {
+			return fmt.Errorf("步骤不存在：%s", payload.StepID)
+		}
+		approvedAt := toUTC(payload.ApprovedAt)
+		gate := payload.Gate
+		gate.CheckedAt = toUTC(gate.CheckedAt)
+		step.Status = StepStatusApproved
+		step.ApprovedAt = approvedAt
+		step.Gate = gate
+		r.Approvals = append(r.Approvals, approvedAt)
+	case EventStepRejected:
+		payload, err := unmarshalPayload[StepRejected](ev)
+		if err != nil {
+			return err
+		}
+		step, ok := r.Steps[payload.StepID]
+		if !ok {
+			return fmt.Errorf("步骤不存在：%s", payload.StepID)
+		}
+		step.Status = StepStatusRejected
+		step.RejectedAt = toUTC(payload.RejectedAt)
+		step.ReasonCode = payload.ReasonCode
+		step.ReasonZh = payload.ReasonZh
+		if payload.ProposalID != "" {
+			step.ProposalID = payload.ProposalID
+		}
+	case EventStepCompleted:
+		payload, err := unmarshalPayload[StepCompleted](ev)
+		if err != nil {
+			return err
+		}
+		step, ok := r.Steps[payload.StepID]
+		if !ok {
+			return fmt.Errorf("步骤不存在：%s", payload.StepID)
+		}
+		receipt := payload.Receipt
+		step.Status = StepStatusCompleted
+		step.CompletedAt = toUTC(payload.CompletedAt)
+		step.Receipt = &receipt
+	case EventTelemetryImported:
+		payload, err := unmarshalPayload[TelemetryImported](ev)
+		if err != nil {
+			return err
+		}
+		alert := TelemetryAlert{
+			AlertID:    payload.AlertID,
+			StepID:     payload.StepID,
+			ObservedAt: toUTC(payload.ObservedAt),
+			Source:     payload.Source,
+			Rule:       payload.Rule,
+			Message:    payload.Message,
+		}
+		if _, exists := r.Alerts[alert.AlertID]; !exists {
+			r.AlertOrder = append(r.AlertOrder, alert.AlertID)
+		}
+		r.Alerts[alert.AlertID] = alert
+	case EventTelemetryCorrelated:
+		payload, err := unmarshalPayload[TelemetryCorrelated](ev)
+		if err != nil {
+			return err
+		}
+		step, ok := r.Steps[payload.StepID]
+		if !ok {
+			return fmt.Errorf("步骤不存在：%s", payload.StepID)
+		}
+		alertIDs := append([]string(nil), payload.AlertIDs...)
+		if alertIDs == nil {
+			alertIDs = []string{}
+		}
+		step.Correlation = &Correlation{
+			AlertIDs:       alertIDs,
+			Classification: payload.Classification,
+			Window:         Window{Start: toUTC(payload.Window.Start), End: toUTC(payload.Window.End)},
+			CorrelatedAt:   toUTC(payload.CorrelatedAt),
+		}
+	case EventRunStopped:
+		payload, err := unmarshalPayload[RunStopped](ev)
+		if err != nil {
+			return err
+		}
+		if r.Stopped {
+			return nil
+		}
+		r.Stopped = true
+		r.StopReason = payload.Reason
+		r.StoppedAt = toUTC(payload.StoppedAt)
+	default:
+		return fmt.Errorf("未知事件类型：%s", ev.Type)
+	}
+	return nil
+}
+
+func HydrateRun(events []eventstore.Event) (*Run, error) {
+	run := NewRun()
+	for _, ev := range events {
+		if err := run.Apply(ev); err != nil {
+			return nil, err
+		}
+	}
+	return run, nil
+}
