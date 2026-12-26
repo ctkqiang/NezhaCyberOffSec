@@ -1,0 +1,14 @@
+database:
+  driver: sqlite
+  sqlite:
+    path: data/bas.db
+  postgres:
+    dsn_env: BAS_POSTGRES_DSN
+policy:
+  max_steps_per_run: 30
+  max_steps_per_minute: 5
+correlation:
+  window: 2m
+server:
+  http: 127.0.0.1:8080
+  grpc: 127.0.0.1:9090
