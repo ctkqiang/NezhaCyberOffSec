@@ -136,17 +136,26 @@ func TestDraftInitialPlanTable(t *testing.T) {
 				}
 			}
 			req := provider.lastRequest(t)
-			for _, keyword := range []string{"JSON", "http_baseline", "dns_baseline", "tls_baseline", "retest", "禁止脚本、命令、原始请求体、请求头、攻击载荷"} {
+			for _, keyword := range []string{"JSON", "retest", "禁止脚本、命令、原始请求体、请求头、攻击载荷"} {
 				if !strings.Contains(req.System, keyword) {
 					t.Fatalf("系统提示应包含关键词 %q：%s", keyword, req.System)
+				}
+			}
+			for _, keyword := range []string{"可用动作目录", "http_baseline", "dns_baseline", "tls_baseline"} {
+				if !strings.Contains(req.User, keyword) {
+					t.Fatalf("用户消息应包含动作目录关键词 %q：%s", keyword, req.User)
 				}
 			}
 			if req.MaxTokens != 900 {
 				t.Fatalf("MaxTokens 期望 900，实际 %d", req.MaxTokens)
 			}
+			jsonPart := strings.SplitN(req.User, "规划输入摘要：\n", 2)
+			if len(jsonPart) != 2 {
+				t.Fatalf("用户消息缺少规划输入摘要分隔：%s", req.User)
+			}
 			var payload map[string]any
-			if err := json.Unmarshal([]byte(req.User), &payload); err != nil {
-				t.Fatalf("用户消息应为合法 JSON：%v", err)
+			if err := json.Unmarshal([]byte(jsonPart[1]), &payload); err != nil {
+				t.Fatalf("用户消息摘要应为合法 JSON：%v", err)
 			}
 			if payload["run_id"] != "run-001" || payload["engagement_id"] != "eng-001" {
 				t.Fatalf("用户消息缺少运行或授权标识：%v", payload)
@@ -189,9 +198,13 @@ func TestDraftUserPayloadIncludesRecentAndRetest(t *testing.T) {
 		t.Fatalf("修订建议错误：%+v", suggestions)
 	}
 	req := provider.lastRequest(t)
+	jsonPart := strings.SplitN(req.User, "规划输入摘要：\n", 2)
+	if len(jsonPart) != 2 {
+		t.Fatalf("用户消息缺少规划输入摘要分隔：%s", req.User)
+	}
 	var payload map[string]any
-	if err := json.Unmarshal([]byte(req.User), &payload); err != nil {
-		t.Fatalf("用户消息应为合法 JSON：%v", err)
+	if err := json.Unmarshal([]byte(jsonPart[1]), &payload); err != nil {
+		t.Fatalf("用户消息摘要应为合法 JSON：%v", err)
 	}
 	recent, ok := payload["recent"].([]any)
 	if !ok || len(recent) != 2 {
@@ -341,7 +354,7 @@ func TestDraftRetestRulesTable(t *testing.T) {
 		{name: "改用DNS基线修订通过", retest: retest, proposals: []proposalMap{makeProposal("dns_baseline", "example.com", "HTTP 回执异常，改用 DNS 基线复核", "解析结果")}, wantAction: "dns_baseline"},
 		{name: "改用TLS基线修订通过", retest: &RetestHint{StepID: "step-dns", Action: "dns_baseline", Target: "example.com", ReasonCode: "rate_limited", ReasonZh: "限速"}, proposals: []proposalMap{makeProposal("tls_baseline", "example.com", "改用 TLS 基线复核", "握手结果")}, wantAction: "tls_baseline"},
 		{name: "修订返回两条提案被拒绝", retest: retest, proposals: []proposalMap{makeProposal("dns_baseline", "example.com", "修订一"), makeProposal("tls_baseline", "example.com", "修订二")}, errContains: "修订规划必须且只能包含 1 条提案"},
-		{name: "修订使用相同基线类型被拒绝", retest: retest, proposals: []proposalMap{makeProposal("http_baseline", "example.com", "重复 HTTP 基线")}, errContains: "修订提案必须使用与失败步骤不同的基线类型"},
+		{name: "修订使用相同动作类型被拒绝", retest: retest, proposals: []proposalMap{makeProposal("http_baseline", "example.com", "重复 HTTP 基线")}, errContains: "修订提案必须使用与失败步骤不同的动作类型"},
 		{name: "修订空提案数组被结构校验拒绝", retest: retest, proposals: []proposalMap{}, errContains: "$.proposals：数量不足，至少需要 1 项"},
 		{name: "修订返回超过上限仍先报数量限制", retest: retest, proposals: []proposalMap{makeProposal("dns_baseline", "example.com", "一"), makeProposal("tls_baseline", "example.com", "二"), makeProposal("dns_baseline", "example.com", "三"), makeProposal("tls_baseline", "example.com", "四")}, errContains: "$.proposals：数量超出限制，最多允许 3 项"},
 	}
