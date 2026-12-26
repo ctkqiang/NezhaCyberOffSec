@@ -47,8 +47,15 @@ func shim(t *testing.T, dir, name, output string) string {
 	return path
 }
 
+// isolatePATH 把 PATH 指向空目录，隔离本机已安装工具对盘点测试的污染。
+func isolatePATH(t *testing.T) {
+	t.Helper()
+	t.Setenv("PATH", t.TempDir())
+}
+
 // TestScanFindsAndVersions 验证盘点能定位工具并读取版本。
 func TestScanFindsAndVersions(t *testing.T) {
+	isolatePATH(t)
 	dir := t.TempDir()
 	shim(t, dir, "nmap", "Nmap version 7.95")
 	shim(t, dir, "httpx", "httpx v1.6.9")
@@ -56,7 +63,6 @@ func TestScanFindsAndVersions(t *testing.T) {
 	reg := DefaultRegistry()
 	dis := NewDiscoverer(reg, nil, time.Second)
 	dis.ExtraDirs = []string{dir}
-	// 清空 PATH 影响：extraDirs 优先即可，无需改动系统环境
 	inv, err := dis.Scan(t.Context())
 	if err != nil {
 		t.Fatalf("盘点失败：%v", err)
@@ -88,6 +94,7 @@ func TestScanFindsAndVersions(t *testing.T) {
 
 // TestScanProbeFailureStillFinds 验证版本探测失败不影响定位。
 func TestScanProbeFailureStillFinds(t *testing.T) {
+	isolatePATH(t)
 	dir := t.TempDir()
 	shim(t, dir, "nmap", "") // 空输出 + 非零退出？脚本仍 exit 0，模拟探测无输出
 	reg := DefaultRegistry()
@@ -131,6 +138,7 @@ func TestExtraDirsTakePrecedence(t *testing.T) {
 
 // TestInventoryCapabilityViews 验证能力视图统计。
 func TestInventoryCapabilityViews(t *testing.T) {
+	isolatePATH(t)
 	dir := t.TempDir()
 	shim(t, dir, "rustscan", "rustscan 2.4.0")
 	shim(t, dir, "curl", "curl 8.7.1")
@@ -240,13 +248,13 @@ func TestResolveSkipsRootToolsForNonRoot(t *testing.T) {
 	inv := &Inventory{Found: map[string]FoundTool{
 		"nmap": {Name: "nmap", Path: "/fake/nmap"},
 	}}
-	// 非 root：nmap 需要 root 被跳过 → 回退到有配方的 naabu（允许安装）
+	// 非 root：nmap（RequiresRoot）被跳过 → 回退到同样有配方且不需要 root 的 rustscan（允许安装）
 	choice, err := reg.Resolve(inv, CapPortScanTCP, Options{AllowProvision: true, IsRoot: false})
 	if err != nil {
 		t.Fatalf("解析失败：%v", err)
 	}
-	if choice.Tool != "naabu" {
-		t.Fatalf("预期跳过 nmap 回退到 naabu，实际 %s（%+v）", choice.Tool, choice)
+	if choice.Tool != "rustscan" || choice.Recipe == nil || choice.Path != "" {
+		t.Fatalf("预期跳过 nmap 回退到可安装的 rustscan，实际 %+v", choice)
 	}
 	// 非 root 且禁止安装：无可用工具
 	if _, err := reg.Resolve(inv, CapPortScanTCP, Options{AllowProvision: false, IsRoot: false}); err == nil {

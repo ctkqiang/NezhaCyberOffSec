@@ -35,6 +35,8 @@ type Provisioner struct {
 	PyBin   string // python3 可执行文件（空则从 PATH 查找）
 	BrewBin string // brew 可执行文件（空则从 PATH 查找）
 
+	GitHubAPI string // GitHub API 基地址（默认 https://api.github.com，测试可指向本地服务）
+
 	DefaultTimeout time.Duration // 单次安装超时（默认 15 分钟）
 
 	mu            sync.Mutex
@@ -197,7 +199,11 @@ func (p *Provisioner) provisionRelease(ctx context.Context, spec *ToolSpec, reci
 	if len(parts) != 2 {
 		return fmt.Errorf("github_release 配方仓库格式无效：%s", recipe.Package)
 	}
-	apiURL := fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", recipe.Package)
+	apiBase := p.GitHubAPI
+	if apiBase == "" {
+		apiBase = "https://api.github.com"
+	}
+	apiURL := fmt.Sprintf("%s/repos/%s/releases/latest", apiBase, recipe.Package)
 	runCtx, cancel := context.WithTimeout(ctx, p.DefaultTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(runCtx, http.MethodGet, apiURL, nil)

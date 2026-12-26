@@ -46,6 +46,10 @@ if [ "$1" = "-m" ] && [ "$2" = "venv" ]; then
   echo '#!/bin/sh' > "$bin"
   echo "echo fake ` + binaryName + ` 2.0" >> "$bin"
   chmod +x "$bin"
+  pip="$3/bin/pip"
+  echo '#!/bin/sh' > "$pip"
+  echo 'exit 0' >> "$pip"
+  chmod +x "$pip"
   exit 0
 fi
 exit 0
@@ -171,6 +175,7 @@ func TestProvisionRelease(t *testing.T) {
 	}
 	prefix := filepath.Join(t.TempDir(), "toolbin")
 	provisioner := NewProvisioner(reg, prefix)
+	provisioner.GitHubAPI = server.URL
 	found, err := provisioner.Provision(t.Context(), "rustscan")
 	if err != nil {
 		t.Fatalf("安装失败：%v", err)
