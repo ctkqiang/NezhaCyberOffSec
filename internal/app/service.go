@@ -1,0 +1,948 @@
+package app
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"nezha_cyber_offsec/internal/agents/correlator"
+	"nezha_cyber_offsec/internal/bus"
+	"nezha_cyber_offsec/internal/domain"
+	"nezha_cyber_offsec/internal/eventstore"
+	"nezha_cyber_offsec/internal/policy"
+)
+
+type ServiceOptions struct {
+	Store                    eventstore.Store
+	Bus                      *bus.Bus
+	Now                      func() time.Time
+	NewID                    func(prefix string) string
+	DefaultMaxSteps          int
+	DefaultMaxStepsPerMinute int
+}
+
+type Service struct {
+	store                    eventstore.Store
+	bus                      *bus.Bus
+	now                      func() time.Time
+	newID                    func(string) string
+	gate                     *policy.Gate
+	defaultMaxSteps          int
+	defaultMaxStepsPerMinute int
+	mu                       sync.Mutex
+	rootCtx                  context.Context
+	rootCancel               context.CancelFunc
+	runContexts              map[string]context.Context
+	runCancels               map[string]context.CancelFunc
+	globalKilled             bool
+}
+
+func NewService(opts ServiceOptions) *Service {
+	now := opts.Now
+	if now == nil {
+		now = time.Now
+	}
+	newID := opts.NewID
+	if newID == nil {
+		newID = DefaultID
+	}
+	maxSteps := opts.DefaultMaxSteps
+	if maxSteps <= 0 {
+		maxSteps = 30
+	}
+	maxPerMinute := opts.DefaultMaxStepsPerMinute
+	if maxPerMinute <= 0 {
+		maxPerMinute = 5
+	}
+	rootCtx, rootCancel := context.WithCancel(context.Background())
+	return &Service{
+		store:                    opts.Store,
+		bus:                      opts.Bus,
+		now:                      now,
+		newID:                    newID,
+		gate:                     policy.NewGate(now),
+		defaultMaxSteps:          maxSteps,
+		defaultMaxStepsPerMinute: maxPerMinute,
+		rootCtx:                  rootCtx,
+		rootCancel:               rootCancel,
+		runContexts:              make(map[string]context.Context),
+		runCancels:               make(map[string]context.CancelFunc),
+	}
+}
+
+func (s *Service) Store() eventstore.Store {
+	return s.store
+}
+
+func (s *Service) nowUTC() time.Time {
+	return s.now().UTC()
+}
+
+func runStream(runID string) string {
+	return domain.StreamRunPrefix + runID
+}
+
+func engagementStream(engagementID string) string {
+	return domain.StreamEngagementPrefix + engagementID
+}
+
+func makeEvent(eventType string, payload any) (eventstore.Event, error) {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return eventstore.Event{}, fmt.Errorf("序列化事件载荷失败：%w", err)
+	}
+	return eventstore.Event{Type: eventType, Payload: raw}, nil
+}
+
+func (s *Service) appendLocked(ctx context.Context, streamID string, expectedVersion int64, events ...eventstore.Event) ([]eventstore.Event, error) {
+	for i := range events {
+		if events[i].ID == "" {
+			events[i].ID = s.newID("evt")
+		}
+		events[i].StreamID = streamID
+		events[i].RecordedAt = s.nowUTC()
+	}
+	saved, err := s.store.Append(ctx, streamID, expectedVersion, events)
+	if err != nil {
+		return nil, err
+	}
+	if s.bus != nil {
+		for _, ev := range saved {
+			s.bus.Publish(ev)
+		}
+	}
+	return saved, nil
+}
+
+func (s *Service) loadRunLocked(ctx context.Context, runID string) (*domain.Run, []eventstore.Event, error) {
+	if strings.TrimSpace(runID) == "" {
+		return nil, nil, invalidf("运行标识不能为空")
+	}
+	events, err := s.store.Load(ctx, runStream(runID))
+	if err != nil {
+		return nil, nil, fmt.Errorf("读取运行事件流失败：%w", err)
+	}
+	if len(events) == 0 {
+		return nil, nil, fmt.Errorf("%w：%s", ErrRunNotFound, runID)
+	}
+	run, err := domain.HydrateRun(events)
+	if err != nil {
+		return nil, nil, fmt.Errorf("重建运行状态失败：%w", err)
+	}
+	return run, events, nil
+}
+
+func (s *Service) runContextLocked(runID string) context.Context {
+	if ctx, exists := s.runContexts[runID]; exists {
+		return ctx
+	}
+	ctx, cancel := context.WithCancel(s.rootCtx)
+	s.runContexts[runID] = ctx
+	s.runCancels[runID] = cancel
+	return ctx
+}
+
+func (s *Service) cancelRunLocked(runID string) {
+	if cancel, exists := s.runCancels[runID]; exists {
+		cancel()
+	}
+}
+
+func (s *Service) RunContext(runID string) context.Context {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.runContextLocked(runID)
+}
+
+func (s *Service) KillSwitchActive() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.globalKilled
+}
+
+func (s *Service) LoadRun(ctx context.Context, runID string) (*domain.Run, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	run, _, err := s.loadRunLocked(ctx, runID)
+	return run, err
+}
+
+func (s *Service) loadAllRunsLocked(ctx context.Context) ([]*domain.Run, error) {
+	streamIDs, err := s.store.StreamIDs(ctx, domain.StreamRunPrefix)
+	if err != nil {
+		return nil, fmt.Errorf("读取运行列表失败：%w", err)
+	}
+	runs := make([]*domain.Run, 0, len(streamIDs))
+	for _, streamID := range streamIDs {
+		runID := strings.TrimPrefix(streamID, domain.StreamRunPrefix)
+		if runID == "" {
+			continue
+		}
+		events, err := s.store.Load(ctx, streamID)
+		if err != nil {
+			return nil, fmt.Errorf("读取运行事件流失败：%w", err)
+		}
+		if len(events) == 0 {
+			continue
+		}
+		run, err := domain.HydrateRun(events)
+		if err != nil {
+			return nil, fmt.Errorf("重建运行状态失败：%w", err)
+		}
+		runs = append(runs, run)
+	}
+	sort.Slice(runs, func(i, j int) bool {
+		if !runs[i].CreatedAt.Equal(runs[j].CreatedAt) {
+			return runs[i].CreatedAt.After(runs[j].CreatedAt)
+		}
+		return runs[i].ID < runs[j].ID
+	})
+	return runs, nil
+}
+
+func (s *Service) ListRuns(ctx context.Context) ([]*domain.Run, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.loadAllRunsLocked(ctx)
+}
+
+func validEngagementID(id string) bool {
+	if id == "" || len(id) > 64 {
+		return false
+	}
+	for i, r := range id {
+		isLetter := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')
+		isDigit := r >= '0' && r <= '9'
+		if isLetter || isDigit {
+			continue
+		}
+		if i > 0 && (r == '.' || r == '_' || r == '-' || r == ':') {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func validToken(value string, allowLong int) bool {
+	if value == "" || len(value) > allowLong {
+		return false
+	}
+	for _, r := range value {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-' || r == ':' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func validAgent(value string) bool {
+	if value == "" || len(value) > 32 {
+		return false
+	}
+	for _, r := range value {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+type CreateRunInput struct {
+	EngagementID      string
+	Allowlist         []string
+	WindowStart       time.Time
+	WindowEnd         time.Time
+	OwnershipVerified bool
+	MaxSteps          int
+	MaxStepsPerMinute int
+}
+
+func (s *Service) CreateRun(ctx context.Context, input CreateRunInput) (*domain.Run, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.globalKilled {
+		return nil, ErrKillSwitchActive
+	}
+	if !validEngagementID(input.EngagementID) {
+		return nil, invalidf("授权编号格式无效：需为 1-64 位字母、数字或以 . _ : - 组成")
+	}
+	if len(input.Allowlist) == 0 {
+		return nil, invalidf("允许列表不能为空")
+	}
+	if len(input.Allowlist) > 50 {
+		return nil, invalidf("允许列表条目不能超过 50 个")
+	}
+	seen := make(map[string]struct{})
+	allowlist := make([]string, 0, len(input.Allowlist))
+	for _, raw := range input.Allowlist {
+		normalized, err := policy.NormalizeAllowlistEntry(raw)
+		if err != nil {
+			return nil, invalidf("允许列表条目无效：%v", err)
+		}
+		if _, exists := seen[normalized]; exists {
+			continue
+		}
+		seen[normalized] = struct{}{}
+		allowlist = append(allowlist, normalized)
+	}
+	if len(allowlist) == 0 {
+		return nil, invalidf("允许列表不能为空")
+	}
+	if input.WindowStart.IsZero() || input.WindowEnd.IsZero() {
+		return nil, invalidf("授权时间窗起止时间不能为空")
+	}
+	start := input.WindowStart.UTC()
+	end := input.WindowEnd.UTC()
+	if !end.After(start) {
+		return nil, invalidf("授权时间窗结束时间必须晚于开始时间")
+	}
+	maxSteps := input.MaxSteps
+	if maxSteps == 0 {
+		maxSteps = s.defaultMaxSteps
+	}
+	if maxSteps < 0 || maxSteps > 1000 {
+		return nil, invalidf("最大批准步骤额度必须在 1 到 1000 之间")
+	}
+	maxPerMinute := input.MaxStepsPerMinute
+	if maxPerMinute == 0 {
+		maxPerMinute = s.defaultMaxStepsPerMinute
+	}
+	if maxPerMinute < 0 || maxPerMinute > 1000 {
+		return nil, invalidf("每分钟最大批准步骤数必须在 1 到 1000 之间")
+	}
+	now := s.nowUTC()
+	scope := domain.ScopeSnapshot{
+		EngagementID:      input.EngagementID,
+		Allowlist:         allowlist,
+		Window:            domain.Window{Start: start, End: end},
+		OwnershipVerified: input.OwnershipVerified,
+		MaxSteps:          maxSteps,
+		MaxStepsPerMinute: maxPerMinute,
+		VerifiedAt:        now,
+	}
+	engPayload := domain.EngagementScopeVerified{
+		EngagementID:      scope.EngagementID,
+		Allowlist:         append([]string(nil), scope.Allowlist...),
+		Window:            scope.Window,
+		OwnershipVerified: scope.OwnershipVerified,
+		MaxSteps:          scope.MaxSteps,
+		MaxStepsPerMinute: scope.MaxStepsPerMinute,
+		VerifiedAt:        scope.VerifiedAt,
+	}
+	engEvent, err := makeEvent(domain.EventEngagementScopeVerified, engPayload)
+	if err != nil {
+		return nil, err
+	}
+	existingEngagement, err := s.store.Load(ctx, engagementStream(input.EngagementID))
+	if err != nil {
+		return nil, fmt.Errorf("读取授权事件流失败：%w", err)
+	}
+	if _, err := s.appendLocked(ctx, engagementStream(input.EngagementID), int64(len(existingEngagement)), engEvent); err != nil {
+		return nil, err
+	}
+	runID := s.newID("run")
+	runPayload := domain.RunCreated{
+		RunID:        runID,
+		EngagementID: input.EngagementID,
+		Scope:        scope,
+		CreatedAt:    now,
+	}
+	runEvent, err := makeEvent(domain.EventRunCreated, runPayload)
+	if err != nil {
+		return nil, err
+	}
+	saved, err := s.appendLocked(ctx, runStream(runID), 0, runEvent)
+	if err != nil {
+		return nil, err
+	}
+	run := domain.NewRun()
+	for _, ev := range saved {
+		if err := run.Apply(ev); err != nil {
+			return nil, fmt.Errorf("应用运行创建事件失败：%w", err)
+		}
+	}
+	s.runContextLocked(runID)
+	return run, nil
+}
+
+type ProposeStepInput struct {
+	RunID           string
+	Agent           string
+	Action          string
+	Target          string
+	Rationale       string
+	ExpectedSignals []string
+	RevisesStepID   string
+}
+
+func validateProposalInput(input ProposeStepInput) error {
+	if strings.TrimSpace(input.RunID) == "" {
+		return invalidf("运行标识不能为空")
+	}
+	if !validAgent(input.Agent) {
+		return invalidf("代理标识格式无效：仅允许字母、数字、下划线和连字符，长度不超过 32")
+	}
+	switch input.Action {
+	case domain.ActionHTTPBaseline, domain.ActionDNSBaseline, domain.ActionTLSBaseline:
+	default:
+		return invalidf("不支持的步骤类型：仅允许 http_baseline、dns_baseline、tls_baseline")
+	}
+	if input.Target == "" || len(input.Target) > 253 {
+		return invalidf("目标长度必须在 1 到 253 个字符之间")
+	}
+	rationaleLen := utf8.RuneCountInString(input.Rationale)
+	if rationaleLen < 1 || rationaleLen > 500 {
+		return invalidf("理由长度必须在 1 到 500 个字符之间")
+	}
+	if len(input.ExpectedSignals) < 1 || len(input.ExpectedSignals) > 5 {
+		return invalidf("预期信号数量必须在 1 到 5 个之间")
+	}
+	for _, signal := range input.ExpectedSignals {
+		signalLen := utf8.RuneCountInString(signal)
+		if signalLen < 1 || signalLen > 200 {
+			return invalidf("预期信号长度必须在 1 到 200 个字符之间")
+		}
+	}
+	if len(input.RevisesStepID) > 128 {
+		return invalidf("修订引用步骤标识长度超过限制")
+	}
+	return nil
+}
+
+func (s *Service) ProposeStep(ctx context.Context, input ProposeStepInput) (*domain.Step, error) {
+	if err := validateProposalInput(input); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	run, events, err := s.loadRunLocked(ctx, input.RunID)
+	if err != nil {
+		return nil, err
+	}
+	if run.Stopped {
+		return nil, fmt.Errorf("%w：%s", ErrRunStopped, input.RunID)
+	}
+	if input.RevisesStepID != "" {
+		previous, exists := run.Steps[input.RevisesStepID]
+		if !exists {
+			return nil, invalidf("修订提案引用的步骤不存在：%s", input.RevisesStepID)
+		}
+		if previous.Action == input.Action {
+			return nil, invalidf("修订提案必须使用与失败步骤不同的基线类型")
+		}
+	}
+	now := s.nowUTC()
+	stepID := s.newID("step")
+	proposalID := s.newID("prop")
+	signals := append([]string(nil), input.ExpectedSignals...)
+	if signals == nil {
+		signals = []string{}
+	}
+	payload := domain.StepProposed{
+		RunID:           input.RunID,
+		StepID:          stepID,
+		ProposalID:      proposalID,
+		Agent:           input.Agent,
+		Action:          input.Action,
+		Target:          input.Target,
+		Rationale:       input.Rationale,
+		ExpectedSignals: signals,
+		ProposedAt:      now,
+		RevisesStepID:   input.RevisesStepID,
+	}
+	ev, err := makeEvent(domain.EventStepProposed, payload)
+	if err != nil {
+		return nil, err
+	}
+	saved, err := s.appendLocked(ctx, runStream(input.RunID), int64(len(events)), ev)
+	if err != nil {
+		return nil, err
+	}
+	for _, stored := range saved {
+		if err := run.Apply(stored); err != nil {
+			return nil, fmt.Errorf("应用步骤提案事件失败：%w", err)
+		}
+	}
+	return cloneStep(run.Steps[stepID]), nil
+}
+
+func cloneStep(step *domain.Step) *domain.Step {
+	if step == nil {
+		return nil
+	}
+	copied := *step
+	copied.ExpectedSignals = append([]string(nil), step.ExpectedSignals...)
+	if step.Receipt != nil {
+		receipt := *step.Receipt
+		copied.Receipt = &receipt
+	}
+	return &copied
+}
+
+func stoppedRejection(stopReason string) (string, string) {
+	switch stopReason {
+	case domain.StopReasonKillSwitch:
+		return domain.ReasonKillSwitch, "Kill switch 已触发，拒绝执行步骤"
+	case domain.StopReasonBudgetExhausted:
+		return domain.ReasonQuotaExhausted, "运行额度已耗尽，拒绝执行步骤"
+	default:
+		return domain.ReasonRunStopped, "运行已终止，拒绝执行步骤"
+	}
+}
+
+func (s *Service) ApproveStep(ctx context.Context, runID, stepID string) (*domain.Step, error) {
+	if strings.TrimSpace(runID) == "" || strings.TrimSpace(stepID) == "" {
+		return nil, invalidf("运行标识和步骤标识不能为空")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	run, events, err := s.loadRunLocked(ctx, runID)
+	if err != nil {
+		return nil, err
+	}
+	step, exists := run.Steps[stepID]
+	if !exists {
+		return nil, fmt.Errorf("%w：%s", ErrStepNotFound, stepID)
+	}
+	if step.Status != domain.StepStatusProposed {
+		return cloneStep(step), nil
+	}
+	now := s.nowUTC()
+	if run.Stopped {
+		code, reasonZh := stoppedRejection(run.StopReason)
+		payload := domain.StepRejected{
+			RunID:      runID,
+			StepID:     stepID,
+			ProposalID: step.ProposalID,
+			ReasonCode: code,
+			ReasonZh:   reasonZh,
+			RejectedAt: now,
+		}
+		ev, err := makeEvent(domain.EventStepRejected, payload)
+		if err != nil {
+			return nil, err
+		}
+		saved, err := s.appendLocked(ctx, runStream(runID), int64(len(events)), ev)
+		if err != nil {
+			return nil, err
+		}
+		for _, stored := range saved {
+			if err := run.Apply(stored); err != nil {
+				return nil, fmt.Errorf("应用步骤拒绝事件失败：%w", err)
+			}
+		}
+		return cloneStep(run.Steps[stepID]), nil
+	}
+	decision := s.gate.Evaluate(s.runContextLocked(runID), policy.Input{
+		Scope:         run.Scope,
+		Action:        step.Action,
+		Target:        step.Target,
+		ApprovedCount: len(run.Approvals),
+		ApprovalTimes: run.Approvals,
+	})
+	pending := make([]eventstore.Event, 0, 2)
+	if decision.Approved {
+		payload := domain.StepApproved{
+			RunID:      runID,
+			StepID:     stepID,
+			ApprovedAt: decision.CheckedAt,
+			Gate:       decision.Summary,
+		}
+		ev, err := makeEvent(domain.EventStepApproved, payload)
+		if err != nil {
+			return nil, err
+		}
+		pending = append(pending, ev)
+	} else {
+		payload := domain.StepRejected{
+			RunID:      runID,
+			StepID:     stepID,
+			ProposalID: step.ProposalID,
+			ReasonCode: decision.ReasonCode,
+			ReasonZh:   decision.ReasonZh,
+			RejectedAt: now,
+		}
+		ev, err := makeEvent(domain.EventStepRejected, payload)
+		if err != nil {
+			return nil, err
+		}
+		pending = append(pending, ev)
+		if decision.Terminate && !run.Stopped {
+			stopPayload := domain.RunStopped{
+				RunID:     runID,
+				Reason:    decision.StopReason,
+				StoppedAt: now,
+			}
+			stopEvent, err := makeEvent(domain.EventRunStopped, stopPayload)
+			if err != nil {
+				return nil, err
+			}
+			pending = append(pending, stopEvent)
+		}
+	}
+	saved, err := s.appendLocked(ctx, runStream(runID), int64(len(events)), pending...)
+	if err != nil {
+		return nil, err
+	}
+	for _, stored := range saved {
+		if err := run.Apply(stored); err != nil {
+			return nil, fmt.Errorf("应用步骤审批事件失败：%w", err)
+		}
+	}
+	if decision.Terminate {
+		s.cancelRunLocked(runID)
+	}
+	return cloneStep(run.Steps[stepID]), nil
+}
+
+type ImportTelemetryInput struct {
+	RunID      string
+	AlertID    string
+	StepID     string
+	ObservedAt time.Time
+	Source     string
+	Rule       string
+	Message    string
+}
+
+type TelemetryResult struct {
+	AlertID   string
+	Duplicate bool
+}
+
+func validateTelemetryInput(input ImportTelemetryInput) error {
+	if strings.TrimSpace(input.RunID) == "" {
+		return invalidf("运行标识不能为空")
+	}
+	if !validToken(input.AlertID, 128) {
+		return invalidf("警报标识格式无效：需为 1-128 位字母、数字或 . _ : -")
+	}
+	if input.StepID != "" && !validToken(input.StepID, 128) {
+		return invalidf("步骤标识格式无效：需为 1-128 位字母、数字或 . _ : -")
+	}
+	if input.ObservedAt.IsZero() {
+		return invalidf("观测时间不能为空")
+	}
+	if strings.TrimSpace(input.Source) == "" || utf8.RuneCountInString(input.Source) > 128 {
+		return invalidf("遥测来源长度必须在 1 到 128 个字符之间")
+	}
+	if strings.TrimSpace(input.Rule) == "" || utf8.RuneCountInString(input.Rule) > 128 {
+		return invalidf("遥测规则名称长度必须在 1 到 128 个字符之间")
+	}
+	if utf8.RuneCountInString(input.Message) > 1000 {
+		return invalidf("遥测消息长度不能超过 1000 个字符")
+	}
+	return nil
+}
+
+func (s *Service) ImportTelemetry(ctx context.Context, input ImportTelemetryInput) (TelemetryResult, error) {
+	if err := validateTelemetryInput(input); err != nil {
+		return TelemetryResult{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	run, events, err := s.loadRunLocked(ctx, input.RunID)
+	if err != nil {
+		return TelemetryResult{}, err
+	}
+	if _, exists := run.Alerts[input.AlertID]; exists {
+		return TelemetryResult{AlertID: input.AlertID, Duplicate: true}, nil
+	}
+	payload := domain.TelemetryImported{
+		RunID:      input.RunID,
+		AlertID:    input.AlertID,
+		StepID:     input.StepID,
+		ObservedAt: input.ObservedAt.UTC(),
+		Source:     input.Source,
+		Rule:       input.Rule,
+		Message:    input.Message,
+	}
+	ev, err := makeEvent(domain.EventTelemetryImported, payload)
+	if err != nil {
+		return TelemetryResult{}, err
+	}
+	saved, err := s.appendLocked(ctx, runStream(input.RunID), int64(len(events)), ev)
+	if err != nil {
+		return TelemetryResult{}, err
+	}
+	for _, stored := range saved {
+		if err := run.Apply(stored); err != nil {
+			return TelemetryResult{}, fmt.Errorf("应用遥测导入事件失败：%w", err)
+		}
+	}
+	return TelemetryResult{AlertID: input.AlertID, Duplicate: false}, nil
+}
+
+type CorrelationInput struct {
+	RunID          string
+	StepID         string
+	AlertIDs       []string
+	Classification string
+	Window         domain.Window
+}
+
+func (s *Service) RecordCorrelation(ctx context.Context, input CorrelationInput) error {
+	switch input.Classification {
+	case domain.ClassificationDetected, domain.ClassificationMissed, domain.ClassificationNoisy:
+	default:
+		return invalidf("关联分类无效：仅允许 detected、missed、noisy")
+	}
+	if strings.TrimSpace(input.RunID) == "" || strings.TrimSpace(input.StepID) == "" {
+		return invalidf("运行标识和步骤标识不能为空")
+	}
+	if input.Window.Start.IsZero() || input.Window.End.IsZero() || input.Window.End.Before(input.Window.Start) {
+		return invalidf("关联窗口无效")
+	}
+	alertIDs := append([]string(nil), input.AlertIDs...)
+	if alertIDs == nil {
+		alertIDs = []string{}
+	}
+	sort.Strings(alertIDs)
+	compacted := alertIDs[:0]
+	for _, id := range alertIDs {
+		if len(compacted) == 0 || compacted[len(compacted)-1] != id {
+			compacted = append(compacted, id)
+		}
+	}
+	alertIDs = compacted
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	run, events, err := s.loadRunLocked(ctx, input.RunID)
+	if err != nil {
+		return err
+	}
+	step, exists := run.Steps[input.StepID]
+	if !exists {
+		return fmt.Errorf("%w：%s", ErrStepNotFound, input.StepID)
+	}
+	if step.Status != domain.StepStatusCompleted {
+		return invalidf("步骤尚未完成，无法记录关联结果")
+	}
+	window := domain.Window{Start: input.Window.Start.UTC(), End: input.Window.End.UTC()}
+	result := correlator.Result{Classification: input.Classification, AlertIDs: alertIDs, Window: window}
+	if correlator.SameAsCurrent(step.Correlation, result) {
+		return nil
+	}
+	payload := domain.TelemetryCorrelated{
+		RunID:          input.RunID,
+		StepID:         input.StepID,
+		AlertIDs:       alertIDs,
+		Classification: input.Classification,
+		Window:         window,
+		CorrelatedAt:   s.nowUTC(),
+	}
+	ev, err := makeEvent(domain.EventTelemetryCorrelated, payload)
+	if err != nil {
+		return err
+	}
+	saved, err := s.appendLocked(ctx, runStream(input.RunID), int64(len(events)), ev)
+	if err != nil {
+		return err
+	}
+	for _, stored := range saved {
+		if err := run.Apply(stored); err != nil {
+			return fmt.Errorf("应用遥测关联事件失败：%w", err)
+		}
+	}
+	return nil
+}
+
+type CompleteStepInput struct {
+	RunID   string
+	StepID  string
+	Receipt domain.Receipt
+}
+
+func (s *Service) CompleteStep(ctx context.Context, input CompleteStepInput) error {
+	if strings.TrimSpace(input.RunID) == "" || strings.TrimSpace(input.StepID) == "" {
+		return invalidf("运行标识和步骤标识不能为空")
+	}
+	if !input.Receipt.Simulated {
+		return invalidf("仅允许写入模拟回执")
+	}
+	if strings.TrimSpace(input.Receipt.Status) == "" || utf8.RuneCountInString(input.Receipt.Status) > 32 {
+		return invalidf("回执状态长度必须在 1 到 32 个字符之间")
+	}
+	if input.Receipt.ElapsedMS < 0 {
+		return invalidf("回执耗时不能为负数")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	run, events, err := s.loadRunLocked(ctx, input.RunID)
+	if err != nil {
+		return err
+	}
+	if run.Stopped {
+		return fmt.Errorf("%w：%s", ErrRunStopped, input.RunID)
+	}
+	step, exists := run.Steps[input.StepID]
+	if !exists {
+		return fmt.Errorf("%w：%s", ErrStepNotFound, input.StepID)
+	}
+	if step.Status != domain.StepStatusApproved {
+		return invalidf("步骤状态不允许写入完成回执：%s", step.Status)
+	}
+	payload := domain.StepCompleted{
+		RunID:       input.RunID,
+		StepID:      input.StepID,
+		CompletedAt: s.nowUTC(),
+		Receipt:     input.Receipt,
+	}
+	ev, err := makeEvent(domain.EventStepCompleted, payload)
+	if err != nil {
+		return err
+	}
+	saved, err := s.appendLocked(ctx, runStream(input.RunID), int64(len(events)), ev)
+	if err != nil {
+		return err
+	}
+	for _, stored := range saved {
+		if err := run.Apply(stored); err != nil {
+			return fmt.Errorf("应用步骤完成事件失败：%w", err)
+		}
+	}
+	return nil
+}
+
+func (s *Service) RejectBeforeExecution(ctx context.Context, runID, stepID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	run, events, err := s.loadRunLocked(ctx, runID)
+	if err != nil {
+		return err
+	}
+	step, exists := run.Steps[stepID]
+	if !exists {
+		return fmt.Errorf("%w：%s", ErrStepNotFound, stepID)
+	}
+	if step.Status != domain.StepStatusApproved {
+		return nil
+	}
+	payload := domain.StepRejected{
+		RunID:      runID,
+		StepID:     stepID,
+		ProposalID: step.ProposalID,
+		ReasonCode: domain.ReasonOutsideTimeWindow,
+		ReasonZh:   "执行前复核：当前 UTC 时间不在授权时间窗内，拒绝执行步骤",
+		RejectedAt: s.nowUTC(),
+	}
+	ev, err := makeEvent(domain.EventStepRejected, payload)
+	if err != nil {
+		return err
+	}
+	saved, err := s.appendLocked(ctx, runStream(runID), int64(len(events)), ev)
+	if err != nil {
+		return err
+	}
+	for _, stored := range saved {
+		if err := run.Apply(stored); err != nil {
+			return fmt.Errorf("应用步骤拒绝事件失败：%w", err)
+		}
+	}
+	return nil
+}
+
+func (s *Service) TriggerKillSwitch(ctx context.Context, runID string) (int, error) {
+	ctx = context.WithoutCancel(ctx)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if runID != "" {
+		run, events, err := s.loadRunLocked(ctx, runID)
+		if err != nil {
+			return 0, err
+		}
+		s.cancelRunLocked(runID)
+		if run.Stopped {
+			return 0, nil
+		}
+		payload := domain.RunStopped{RunID: runID, Reason: domain.StopReasonKillSwitch, StoppedAt: s.nowUTC()}
+		ev, err := makeEvent(domain.EventRunStopped, payload)
+		if err != nil {
+			return 0, err
+		}
+		if _, err := s.appendLocked(ctx, runStream(runID), int64(len(events)), ev); err != nil {
+			return 0, err
+		}
+		return 1, nil
+	}
+	s.globalKilled = true
+	s.rootCancel()
+	stopped, err := s.stopActiveLocked(ctx, domain.StopReasonKillSwitch)
+	if err != nil {
+		return stopped, err
+	}
+	return stopped, nil
+}
+
+func (s *Service) StopActiveRuns(ctx context.Context, reason string) (int, error) {
+	switch reason {
+	case domain.StopReasonShutdown, domain.StopReasonManual:
+	default:
+		return 0, invalidf("不支持的终止原因：%s", reason)
+	}
+	ctx = context.WithoutCancel(ctx)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stopActiveLocked(ctx, reason)
+}
+
+func (s *Service) stopActiveLocked(ctx context.Context, reason string) (int, error) {
+	streamIDs, err := s.store.StreamIDs(ctx, domain.StreamRunPrefix)
+	if err != nil {
+		return 0, fmt.Errorf("读取运行列表失败：%w", err)
+	}
+	stopped := 0
+	for _, streamID := range streamIDs {
+		runID := strings.TrimPrefix(streamID, domain.StreamRunPrefix)
+		if runID == "" {
+			continue
+		}
+		events, err := s.store.Load(ctx, streamID)
+		if err != nil {
+			return stopped, fmt.Errorf("读取运行事件流失败：%w", err)
+		}
+		if len(events) == 0 {
+			continue
+		}
+		run, err := domain.HydrateRun(events)
+		if err != nil {
+			return stopped, fmt.Errorf("重建运行状态失败：%w", err)
+		}
+		s.cancelRunLocked(runID)
+		if run.Stopped {
+			continue
+		}
+		payload := domain.RunStopped{RunID: runID, Reason: reason, StoppedAt: s.nowUTC()}
+		ev, err := makeEvent(domain.EventRunStopped, payload)
+		if err != nil {
+			return stopped, err
+		}
+		if _, err := s.appendLocked(ctx, streamID, int64(len(events)), ev); err != nil {
+			return stopped, err
+		}
+		stopped++
+	}
+	return stopped, nil
+}
+
+func (s *Service) ActiveRunCount(ctx context.Context) (int, error) {
+	runs, err := s.ListRuns(ctx)
+	if err != nil {
+		return 0, err
+	}
+	active := 0
+	for _, run := range runs {
+		if !run.Stopped {
+			active++
+		}
+	}
+	return active, nil
+}
