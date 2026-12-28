@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -86,6 +87,7 @@ type Engine struct {
 	mode               string
 	registry           *toolbox.Registry
 	inventory          *toolbox.Inventory
+	autoProvision      bool
 	autoConfirmExploit bool
 	isRoot             bool
 
@@ -146,6 +148,7 @@ func NewEngine(opts EngineOptions) *Engine {
 		mode:               mode,
 		registry:           registry,
 		inventory:          inventory,
+		autoProvision:      opts.AutoProvision,
 		autoConfirmExploit: opts.AutoConfirmExploit,
 		isRoot:             isRoot,
 
@@ -327,6 +330,9 @@ func (e *Engine) handleEvent(ev eventstore.Event) {
 			return
 		}
 		e.schedulePlan(runID, payload.StepID)
+		if run, loadErr := e.svc.LoadRun(context.Background(), runID); loadErr == nil && !canRetest(run, payload.StepID) {
+			e.maybeContinueRun(runID)
+		}
 	case domain.EventStepCompleted:
 		var payload domain.StepCompleted
 		if err := decodePayload(ev.Payload, &payload); err != nil {
@@ -366,8 +372,9 @@ func (e *Engine) inventoryRun(runID string) {
 	if e.registry == nil || e.inventory == nil {
 		return
 	}
-	tools := make([]domain.ToolboxTool, 0, len(e.inventory.Found))
-	for _, found := range e.inventory.Found {
+	foundTools := e.inventory.ListTools()
+	tools := make([]domain.ToolboxTool, 0, len(foundTools))
+	for _, found := range foundTools {
 		tools = append(tools, domain.ToolboxTool{Name: found.Name, Path: found.Path, Version: found.Version})
 	}
 	err := e.svc.InventoriedToolbox(context.Background(), InventoriedToolboxInput{
@@ -402,11 +409,34 @@ func (e *Engine) cleanupToolbox(runID string) {
 }
 
 // availableActions 返回本次运行规划器可用的动作目录。
+// 真实模式下仅暴露当前工具清单可执行（或已启用自动安装且可安装）的能力，
+// 并在未开启自动确认时排除 exploit 类能力，避免规划器持续提出必然被拒绝的动作。
 func (e *Engine) availableActions() []string {
 	if e.mode == ExecModeReal && e.registry != nil {
-		return e.registry.CapabilityNames()
+		available := make(map[string]bool)
+		if e.inventory != nil {
+			for _, name := range e.inventory.AvailableCapabilities(e.registry, e.isRoot) {
+				available[name] = true
+			}
+			if e.autoProvision {
+				for _, name := range e.inventory.ProvisionableCapabilities(e.registry, e.isRoot) {
+					available[name] = true
+				}
+			}
+		}
+		actions := make([]string, 0, len(available))
+		for name := range available {
+			if !e.autoConfirmExploit {
+				if class, ok := e.registry.ClassOf(name); ok && class == toolbox.ClassExploit {
+					continue
+				}
+			}
+			actions = append(actions, name)
+		}
+		sort.Strings(actions)
+		return actions
 	}
-	return planner.DefaultActions
+	return append([]string(nil), planner.DefaultActions...)
 }
 
 // continueDebounce 是续测规划的防抖窗口：同批次的多条完成事件在窗口内合并为一次续测。
@@ -562,6 +592,25 @@ func canRetest(run *domain.Run, hintStepID string) bool {
 	return true
 }
 
+func fillRecentEvidence(item *planner.RecentStep, step *domain.Step) {
+	if step == nil {
+		return
+	}
+	if step.Receipt != nil {
+		item.ReceiptStatus = step.Receipt.Status
+		item.ReceiptError = step.Receipt.ErrorZh
+		item.Tool = step.Receipt.Tool
+	}
+	if step.Correlation != nil {
+		item.CorrelationClassification = step.Correlation.Classification
+		item.AlertCount = len(step.Correlation.AlertIDs)
+	}
+}
+
+func stepKey(action, target string) string {
+	return action + "\x00" + target
+}
+
 func buildPlanInput(run *domain.Run, hint *planner.RetestHint, availableActions []string) planner.PlanInput {
 	recent := make([]planner.RecentStep, 0, 10)
 	for i := len(run.StepOrder) - 1; i >= 0 && len(recent) < 10; i-- {
@@ -582,13 +631,59 @@ func buildPlanInput(run *domain.Run, hint *planner.RetestHint, availableActions 
 			item.ReasonCode = step.ReasonCode
 			item.ReasonZh = step.ReasonZh
 		}
-		if step.Receipt != nil {
-			item.ReceiptStatus = step.Receipt.Status
-		}
+		fillRecentEvidence(&item, step)
 		recent = append(recent, item)
 	}
 	for i, j := 0, len(recent)-1; i < j; i, j = i+1, j-1 {
 		recent[i], recent[j] = recent[j], recent[i]
+	}
+	attempted := make([]planner.AttemptedStep, 0, 8)
+	seenAttempts := make(map[string]bool)
+	for i := len(run.StepOrder) - 1; i >= 0 && len(attempted) < 50; i-- {
+		step := run.Steps[run.StepOrder[i]]
+		if step == nil {
+			continue
+		}
+		key := stepKey(step.Action, step.Target)
+		if seenAttempts[key] {
+			continue
+		}
+		seenAttempts[key] = true
+		item := planner.AttemptedStep{
+			Action:  step.Action,
+			Target:  step.Target,
+			Outcome: step.Status,
+		}
+		if step.Receipt != nil {
+			item.ReceiptStatus = step.Receipt.Status
+		}
+		if step.Correlation != nil {
+			item.CorrelationClassification = step.Correlation.Classification
+		}
+		attempted = append(attempted, item)
+	}
+	for i, j := 0, len(attempted)-1; i < j; i, j = i+1, j-1 {
+		attempted[i], attempted[j] = attempted[j], attempted[i]
+	}
+	gaps := make([]planner.GapHint, 0, 4)
+	for i := len(run.StepOrder) - 1; i >= 0 && len(gaps) < 10; i-- {
+		step := run.Steps[run.StepOrder[i]]
+		if step == nil || step.Status != domain.StepStatusCompleted || step.Correlation == nil {
+			continue
+		}
+		if step.Correlation.Classification != domain.ClassificationMissed && step.Correlation.Classification != domain.ClassificationNoisy {
+			continue
+		}
+		gaps = append(gaps, planner.GapHint{
+			StepID:         step.StepID,
+			Action:         step.Action,
+			Target:         step.Target,
+			Classification: step.Correlation.Classification,
+			AlertCount:     len(step.Correlation.AlertIDs),
+		})
+	}
+	for i, j := 0, len(gaps)-1; i < j; i, j = i+1, j-1 {
+		gaps[i], gaps[j] = gaps[j], gaps[i]
 	}
 	remaining := run.Scope.MaxSteps - len(run.Approvals)
 	if remaining < 0 {
@@ -605,8 +700,33 @@ func buildPlanInput(run *domain.Run, hint *planner.RetestHint, availableActions 
 		RemainingSteps:   remaining,
 		Recent:           recent,
 		Retest:           hint,
+		Attempted:        attempted,
+		Gaps:             gaps,
 		AvailableActions: append([]string(nil), availableActions...),
 	}
+}
+
+func buildRetestHint(step *domain.Step) *planner.RetestHint {
+	if step == nil {
+		return nil
+	}
+	hint := &planner.RetestHint{
+		StepID:     step.StepID,
+		Action:     step.Action,
+		Target:     step.Target,
+		ReasonCode: step.ReasonCode,
+		ReasonZh:   step.ReasonZh,
+	}
+	if step.Receipt != nil {
+		hint.ReceiptStatus = step.Receipt.Status
+		hint.ReceiptError = step.Receipt.ErrorZh
+		hint.Tool = step.Receipt.Tool
+	}
+	if step.Correlation != nil {
+		hint.CorrelationClassification = step.Correlation.Classification
+		hint.AlertCount = len(step.Correlation.AlertIDs)
+	}
+	return hint
 }
 
 func (e *Engine) planRun(runID, hintStepID string) {
@@ -635,17 +755,7 @@ func (e *Engine) planRun(runID, hintStepID string) {
 		if !canRetest(run, hintStepID) {
 			return
 		}
-		step := run.Steps[hintStepID]
-		hint = &planner.RetestHint{
-			StepID:     step.StepID,
-			Action:     step.Action,
-			Target:     step.Target,
-			ReasonCode: step.ReasonCode,
-			ReasonZh:   step.ReasonZh,
-		}
-		if step.Receipt != nil {
-			hint.ReceiptStatus = step.Receipt.Status
-		}
+		hint = buildRetestHint(run.Steps[hintStepID])
 	}
 	input := buildPlanInput(run, hint, e.availableActions())
 	suggestions, err := e.planner.Draft(runCtx, input)
@@ -665,9 +775,23 @@ func (e *Engine) planRun(runID, hintStepID string) {
 	if hint != nil {
 		revision = hint.StepID
 	}
+	seenPairs := make(map[string]bool)
+	if hint == nil {
+		for _, stepID := range run.StepOrder {
+			step := run.Steps[stepID]
+			if step != nil {
+				seenPairs[stepKey(step.Action, step.Target)] = true
+			}
+		}
+	}
 	for _, suggestion := range suggestions {
 		if runCtx.Err() != nil {
 			return
+		}
+		key := stepKey(suggestion.Action, suggestion.Target)
+		if hint == nil && seenPairs[key] {
+			e.logger.Info("跳过重复的自动提案", "run_id", runID, "action", suggestion.Action, "target", suggestion.Target)
+			continue
 		}
 		_, err := e.svc.ProposeStep(context.Background(), ProposeStepInput{
 			RunID:           runID,
@@ -683,6 +807,10 @@ func (e *Engine) planRun(runID, hintStepID string) {
 				return
 			}
 			e.logger.Warn("步骤提案写入失败", "run_id", runID, "error", err)
+			continue
+		}
+		if hint == nil {
+			seenPairs[key] = true
 		}
 	}
 }

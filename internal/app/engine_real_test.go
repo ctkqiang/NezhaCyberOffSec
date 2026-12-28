@@ -3,6 +3,7 @@ package app
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -278,4 +279,51 @@ func TestRealModeProvisionAndCleanup(t *testing.T) {
 		_, statErr := os.Stat(prefix)
 		return os.IsNotExist(statErr)
 	})
+}
+
+func TestRealModeAvailableActionsFiltered(t *testing.T) {
+	cases := []struct {
+		name          string
+		autoProvision bool
+		autoConfirm   bool
+		want          []string
+	}{
+		{name: "仅已安装且排除利用类", autoProvision: false, autoConfirm: false, want: []string{testCapReal}},
+		{name: "启用自动安装补充可安装能力", autoProvision: true, autoConfirm: false, want: []string{testCapReal, "provision_only"}},
+		{name: "启用自动确认放行利用类", autoProvision: false, autoConfirm: true, want: []string{"echo_exploit", testCapReal}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			echoDir := t.TempDir()
+			reg := realTestRegistry(t, echoDir)
+			reg.Capabilities["provision_only"] = &toolbox.CapabilityDef{Name: "provision_only", Class: toolbox.ClassBaseline, Candidates: []string{"echohead"}}
+			h := newTestHarness(t, harnessOptions{
+				startEngine: true,
+				serviceDefaults: func(opts *ServiceOptions) {
+					opts.AllowedActions = []string{testCapReal, "echo_exploit", "provision_only"}
+				},
+				engineOptions: func(opts *EngineOptions) {
+					opts.Mode = ExecModeReal
+					opts.Registry = reg
+					opts.Inventory = realInventory(t, reg, echoDir)
+					opts.ArtifactDir = filepath.Join(t.TempDir(), "artifacts")
+					opts.ToolPrefixBase = filepath.Join(t.TempDir(), "runs")
+					opts.Secret = []byte("测试密钥")
+					opts.AutoProvision = tc.autoProvision
+					opts.AutoConfirmExploit = tc.autoConfirm
+				},
+				plannerScript: func(call int, input planner.PlanInput) ([]planner.Suggestion, error) {
+					return nil, nil
+				},
+			})
+			mustCreateRun(t, h, validCreateInput())
+			waitFor(t, 5*time.Second, "规划器被调用", func() bool {
+				return len(h.planner.Calls()) > 0
+			})
+			calls := h.planner.Calls()
+			if !reflect.DeepEqual(calls[0].AvailableActions, tc.want) {
+				t.Fatalf("可用动作目录错误：期望 %v，实际 %v", tc.want, calls[0].AvailableActions)
+			}
+		})
+	}
 }

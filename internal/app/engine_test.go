@@ -1373,6 +1373,215 @@ func TestEngineTriggerPlanWithoutPlanner(t *testing.T) {
 	}
 }
 
+func TestBuildPlanInputAdaptiveEvidence(t *testing.T) {
+	windowStart := testBase.Add(-time.Hour)
+	windowEnd := testBase.Add(2 * time.Hour)
+	stepRejected := &domain.Step{
+		StepID: "step-1", Action: domain.ActionHTTPBaseline, Target: "example.com",
+		Status: domain.StepStatusRejected, ReasonCode: domain.ReasonTargetNotAllowed, ReasonZh: "目标不在授权允许列表内，拒绝执行步骤",
+	}
+	stepNoisy := &domain.Step{
+		StepID: "step-2", Action: domain.ActionDNSBaseline, Target: "api.example.org",
+		Status: domain.StepStatusCompleted, Receipt: &domain.Receipt{Status: "ok", Simulated: true, Tool: "dig"},
+		Correlation: &domain.Correlation{Classification: domain.ClassificationNoisy, AlertIDs: []string{"a-1", "a-2"}},
+	}
+	stepFailed := &domain.Step{
+		StepID: "step-3", Action: domain.ActionHTTPBaseline, Target: "example.com",
+		Status:      domain.StepStatusCompleted,
+		Receipt:     &domain.Receipt{Status: "failed", ErrorZh: "连接被拒绝", Tool: "curl"},
+		Correlation: &domain.Correlation{Classification: domain.ClassificationMissed, AlertIDs: []string{}},
+	}
+	run := &domain.Run{
+		ID:           "run-1",
+		EngagementID: "eng-001",
+		Scope: domain.ScopeSnapshot{
+			Allowlist: []string{"example.com", "*.example.org"},
+			Window:    domain.Window{Start: windowStart, End: windowEnd},
+			MaxSteps:  10, MaxStepsPerMinute: 5,
+		},
+		Steps:     map[string]*domain.Step{"step-1": stepRejected, "step-2": stepNoisy, "step-3": stepFailed},
+		StepOrder: []string{"step-1", "step-2", "step-3"},
+		Approvals: []time.Time{testBase, testBase},
+	}
+	hint := buildRetestHint(stepFailed)
+	if hint == nil || hint.StepID != "step-3" || hint.Action != domain.ActionHTTPBaseline || hint.Target != "example.com" ||
+		hint.ReceiptStatus != "failed" || hint.ReceiptError != "连接被拒绝" || hint.Tool != "curl" ||
+		hint.CorrelationClassification != domain.ClassificationMissed || hint.AlertCount != 0 {
+		t.Fatalf("复测提示证据字段错误：%+v", hint)
+	}
+	input := buildPlanInput(run, hint, []string{domain.ActionHTTPBaseline})
+	if input.Retest != hint || input.ApprovedSteps != 2 || input.RemainingSteps != 8 {
+		t.Fatalf("规划输入基础字段错误：%+v", input)
+	}
+	if len(input.Recent) != 3 {
+		t.Fatalf("最近步骤数量期望 3，实际 %d", len(input.Recent))
+	}
+	if recent := input.Recent[0]; recent.StepID != "step-1" || recent.Outcome != domain.StepStatusRejected || recent.ReasonCode != domain.ReasonTargetNotAllowed || recent.CorrelationClassification != "" {
+		t.Fatalf("最近步骤首项字段错误：%+v", recent)
+	}
+	if recent := input.Recent[1]; recent.StepID != "step-2" || recent.ReceiptStatus != "ok" || recent.Tool != "dig" || recent.CorrelationClassification != domain.ClassificationNoisy || recent.AlertCount != 2 {
+		t.Fatalf("最近步骤次项证据字段错误：%+v", recent)
+	}
+	if recent := input.Recent[2]; recent.StepID != "step-3" || recent.ReceiptStatus != "failed" || recent.ReceiptError != "连接被拒绝" || recent.Tool != "curl" || recent.CorrelationClassification != domain.ClassificationMissed || recent.AlertCount != 0 {
+		t.Fatalf("最近步骤末项证据字段错误：%+v", recent)
+	}
+	if len(input.Attempted) != 2 {
+		t.Fatalf("attempted 应去重为 2 条，实际 %d：%+v", len(input.Attempted), input.Attempted)
+	}
+	if item := input.Attempted[0]; item.Action != domain.ActionDNSBaseline || item.Target != "api.example.org" || item.Outcome != domain.StepStatusCompleted || item.ReceiptStatus != "ok" || item.CorrelationClassification != domain.ClassificationNoisy {
+		t.Fatalf("attempted 首项字段错误：%+v", item)
+	}
+	if item := input.Attempted[1]; item.Action != domain.ActionHTTPBaseline || item.Target != "example.com" || item.Outcome != domain.StepStatusCompleted || item.ReceiptStatus != "failed" || item.CorrelationClassification != domain.ClassificationMissed {
+		t.Fatalf("attempted 末项应保留最新一次尝试：%+v", item)
+	}
+	if len(input.Gaps) != 2 {
+		t.Fatalf("gaps 数量期望 2，实际 %d：%+v", len(input.Gaps), input.Gaps)
+	}
+	if gap := input.Gaps[0]; gap.StepID != "step-2" || gap.Action != domain.ActionDNSBaseline || gap.Target != "api.example.org" || gap.Classification != domain.ClassificationNoisy || gap.AlertCount != 2 {
+		t.Fatalf("gaps 首项字段错误：%+v", gap)
+	}
+	if gap := input.Gaps[1]; gap.StepID != "step-3" || gap.Classification != domain.ClassificationMissed || gap.AlertCount != 0 {
+		t.Fatalf("gaps 次项字段错误：%+v", gap)
+	}
+}
+
+func TestEnginePlannerSkipsDuplicateContinuationProposals(t *testing.T) {
+	h := newTestHarness(t, harnessOptions{
+		startEngine: true,
+		plannerScript: func(call int, input planner.PlanInput) ([]planner.Suggestion, error) {
+			switch call {
+			case 0:
+				return []planner.Suggestion{
+					{Action: domain.ActionHTTPBaseline, Target: "example.com", Rationale: "初始 HTTP 基线验证", ExpectedSignals: []string{"状态码"}},
+				}, nil
+			case 1:
+				return []planner.Suggestion{
+					{Action: domain.ActionHTTPBaseline, Target: "example.com", Rationale: "重复 HTTP 基线验证", ExpectedSignals: []string{"状态码"}},
+					{Action: domain.ActionTLSBaseline, Target: "10.0.0.5", Rationale: "补充 TLS 基线验证", ExpectedSignals: []string{"证书链"}},
+					{Action: domain.ActionTLSBaseline, Target: "10.0.0.5", Rationale: "同批次重复 TLS 提案", ExpectedSignals: []string{"证书链"}},
+				}, nil
+			default:
+				return nil, nil
+			}
+		},
+	})
+	mustCreateRun(t, h, validCreateInput())
+	waitFor(t, 5*time.Second, "重复提案被过滤且新提案完成", func() bool {
+		run, err := h.svc.LoadRun(context.Background(), "run-1")
+		if err != nil || len(run.StepOrder) != 2 || len(h.planner.Calls()) < 3 {
+			return false
+		}
+		for _, stepID := range run.StepOrder {
+			step := run.Steps[stepID]
+			if step.Status != domain.StepStatusCompleted || step.Correlation == nil {
+				return false
+			}
+		}
+		return true
+	})
+	time.Sleep(60 * time.Millisecond)
+	run := loadRun(t, h, "run-1")
+	if !reflect.DeepEqual(run.StepOrder, []string{"step-1", "step-2"}) {
+		t.Fatalf("重复提案不应生成新步骤：%v", run.StepOrder)
+	}
+	second := run.Steps["step-2"]
+	if second.Action != domain.ActionTLSBaseline || second.Target != "10.0.0.5" || second.Rationale != "补充 TLS 基线验证" {
+		t.Fatalf("非重复提案步骤字段错误：%+v", second)
+	}
+	calls := h.planner.Calls()
+	if len(calls) != 3 {
+		t.Fatalf("规划器调用次数期望 3，实际 %d", len(calls))
+	}
+	hasHTTPAttempt := false
+	for _, item := range calls[1].Attempted {
+		if item.Action == domain.ActionHTTPBaseline && item.Target == "example.com" && item.Outcome == domain.StepStatusCompleted && item.ReceiptStatus == "ok" {
+			hasHTTPAttempt = true
+		}
+	}
+	if !hasHTTPAttempt {
+		t.Fatalf("续测规划 attempted 缺少已完成步骤：%+v", calls[1].Attempted)
+	}
+	if len(calls[1].Gaps) != 1 || calls[1].Gaps[0].StepID != "step-1" || calls[1].Gaps[0].Classification != domain.ClassificationMissed {
+		t.Fatalf("续测规划 gaps 缺少漏检证据：%+v", calls[1].Gaps)
+	}
+}
+
+func TestEngineRejectionRetestExhaustionContinues(t *testing.T) {
+	h := newTestHarness(t, harnessOptions{
+		startEngine: true,
+		plannerScript: func(call int, input planner.PlanInput) ([]planner.Suggestion, error) {
+			if input.Retest == nil {
+				switch call {
+				case 0:
+					return []planner.Suggestion{
+						{Action: domain.ActionHTTPBaseline, Target: "outside.example.net", Rationale: "初始越界提案", ExpectedSignals: []string{"状态码"}},
+					}, nil
+				case 3:
+					return []planner.Suggestion{
+						{Action: domain.ActionHTTPBaseline, Target: "example.com", Rationale: "复测链耗尽后继续规划", ExpectedSignals: []string{"状态码"}},
+					}, nil
+				default:
+					return nil, nil
+				}
+			}
+			switch input.Retest.Action {
+			case domain.ActionHTTPBaseline:
+				return []planner.Suggestion{
+					{Action: domain.ActionDNSBaseline, Target: "outside.example.net", Rationale: "HTTP 被拒后改用 DNS 复测", ExpectedSignals: []string{"解析记录"}},
+				}, nil
+			case domain.ActionDNSBaseline:
+				return []planner.Suggestion{
+					{Action: domain.ActionTLSBaseline, Target: "outside.example.net", Rationale: "DNS 被拒后改用 TLS 复测", ExpectedSignals: []string{"证书链"}},
+				}, nil
+			default:
+				return []planner.Suggestion{
+					{Action: domain.ActionHTTPBaseline, Target: "outside.example.net", Rationale: "TLS 被拒后改用 HTTP 复测", ExpectedSignals: []string{"状态码"}},
+				}, nil
+			}
+		},
+	})
+	input := validCreateInput()
+	input.MaxSteps = 10
+	input.MaxStepsPerMinute = 10
+	mustCreateRun(t, h, input)
+	waitFor(t, 5*time.Second, "复测链耗尽后继续规划并完成新步骤", func() bool {
+		run, err := h.svc.LoadRun(context.Background(), "run-1")
+		if err != nil || len(run.StepOrder) != 4 || len(h.planner.Calls()) < 5 {
+			return false
+		}
+		last := run.Steps["step-4"]
+		return last != nil && last.Status == domain.StepStatusCompleted && last.Correlation != nil
+	})
+	time.Sleep(60 * time.Millisecond)
+	run := loadRun(t, h, "run-1")
+	if !reflect.DeepEqual(run.StepOrder, []string{"step-1", "step-2", "step-3", "step-4"}) {
+		t.Fatalf("步骤顺序错误：%v", run.StepOrder)
+	}
+	for _, stepID := range []string{"step-1", "step-2", "step-3"} {
+		step := run.Steps[stepID]
+		if step.Status != domain.StepStatusRejected || step.ReasonCode != domain.ReasonTargetNotAllowed {
+			t.Fatalf("步骤 %s 应因目标越界被拒绝：%+v", stepID, step)
+		}
+	}
+	if run.Steps["step-2"].RevisesStepID != "step-1" || run.Steps["step-3"].RevisesStepID != "step-2" {
+		t.Fatalf("复测链引用错误：%+v / %+v", run.Steps["step-2"], run.Steps["step-3"])
+	}
+	continued := run.Steps["step-4"]
+	if continued.Action != domain.ActionHTTPBaseline || continued.Target != "example.com" || continued.RevisesStepID != "" || continued.Rationale != "复测链耗尽后继续规划" {
+		t.Fatalf("复测链耗尽后的新步骤字段错误：%+v", continued)
+	}
+	if run.Stopped || len(run.Approvals) != 1 {
+		t.Fatalf("复测耗尽不应终止运行且仅最新步骤获批：stopped=%v approvals=%d", run.Stopped, len(run.Approvals))
+	}
+	calls := h.planner.Calls()
+	if len(calls) != 5 {
+		t.Fatalf("规划器调用次数期望 5，实际 %d", len(calls))
+	}
+	if calls[3].Retest != nil {
+		t.Fatalf("复测链耗尽后的续测规划不应携带 retest：%+v", calls[3].Retest)
+	}
+}
+
 func eventTypesFromTimeline(events []projections.TimelineEvent) []string {
 	types := make([]string, 0, len(events))
 	for _, ev := range events {
