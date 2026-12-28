@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -17,15 +18,29 @@ type FoundTool struct {
 	Version string `json:"version"` // 版本探测首行输出（截断），探测失败时为空
 }
 
-// Inventory 是一次环境盘点的结果快照。
+// Inventory 是一次环境盘点的结果；Found 可能在自动安装后更新，读写需通过方法以保证并发安全。
 type Inventory struct {
+	mu        sync.RWMutex
 	Found     map[string]FoundTool `json:"found"`
 	CheckedAt time.Time            `json:"checked_at"`
 }
 
+func (inv *Inventory) hasToolLocked(name string) bool {
+	if inv == nil || inv.Found == nil {
+		return false
+	}
+	_, ok := inv.Found[name]
+	return ok
+}
+
 // Tool 返回按规范名定位的工具。
 func (inv *Inventory) Tool(name string) (FoundTool, bool) {
-	if inv == nil || inv.Found == nil {
+	if inv == nil {
+		return FoundTool{}, false
+	}
+	inv.mu.RLock()
+	defer inv.mu.RUnlock()
+	if inv.Found == nil {
 		return FoundTool{}, false
 	}
 	tool, ok := inv.Found[name]
@@ -38,11 +53,50 @@ func (inv *Inventory) HasTool(name string) bool {
 	return ok
 }
 
+// SetTool 记录或更新一个已定位工具（自动安装完成后调用）。
+func (inv *Inventory) SetTool(name string, found FoundTool) {
+	if inv == nil {
+		return
+	}
+	inv.mu.Lock()
+	defer inv.mu.Unlock()
+	if inv.Found == nil {
+		inv.Found = make(map[string]FoundTool)
+	}
+	inv.Found[name] = found
+}
+
+// ListTools 返回当前工具清单快照（按名称字典序）。
+func (inv *Inventory) ListTools() []FoundTool {
+	if inv == nil {
+		return []FoundTool{}
+	}
+	inv.mu.RLock()
+	defer inv.mu.RUnlock()
+	if len(inv.Found) == 0 {
+		return []FoundTool{}
+	}
+	names := make([]string, 0, len(inv.Found))
+	for name := range inv.Found {
+		names = append(names, name)
+	}
+	sortStrings(names)
+	out := make([]FoundTool, 0, len(names))
+	for _, name := range names {
+		out = append(out, inv.Found[name])
+	}
+	return out
+}
+
 // MissingTools 返回注册表中未定位的工具名（按字典序）。
 func (inv *Inventory) MissingTools(reg *Registry) []string {
+	if inv != nil {
+		inv.mu.RLock()
+		defer inv.mu.RUnlock()
+	}
 	var missing []string
 	for name := range reg.Tools {
-		if !inv.HasTool(name) {
+		if !inv.hasToolLocked(name) {
 			missing = append(missing, name)
 		}
 	}
@@ -52,6 +106,10 @@ func (inv *Inventory) MissingTools(reg *Registry) []string {
 
 // AvailableCapabilities 返回无需安装即可执行的能力（按字典序）。
 func (inv *Inventory) AvailableCapabilities(reg *Registry, isRoot bool) []string {
+	if inv != nil {
+		inv.mu.RLock()
+		defer inv.mu.RUnlock()
+	}
 	var out []string
 	for name, def := range reg.Capabilities {
 		for _, tool := range def.Candidates {
@@ -62,7 +120,7 @@ func (inv *Inventory) AvailableCapabilities(reg *Registry, isRoot bool) []string
 			if spec.RequiresRoot && !isRoot {
 				continue
 			}
-			if inv.HasTool(tool) {
+			if inv.hasToolLocked(tool) {
 				out = append(out, name)
 				break
 			}
@@ -74,6 +132,10 @@ func (inv *Inventory) AvailableCapabilities(reg *Registry, isRoot bool) []string
 
 // ProvisionableCapabilities 返回当前不可执行、但可自动安装后执行的能力（按字典序）。
 func (inv *Inventory) ProvisionableCapabilities(reg *Registry, isRoot bool) []string {
+	if inv != nil {
+		inv.mu.RLock()
+		defer inv.mu.RUnlock()
+	}
 	var out []string
 	for name, def := range reg.Capabilities {
 		already := false
@@ -85,7 +147,7 @@ func (inv *Inventory) ProvisionableCapabilities(reg *Registry, isRoot bool) []st
 			if spec.RequiresRoot && !isRoot {
 				continue
 			}
-			if inv.HasTool(tool) {
+			if inv.hasToolLocked(tool) {
 				already = true
 				break
 			}

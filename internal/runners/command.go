@@ -119,12 +119,7 @@ func (c *CommandExecutor) Execute(ctx context.Context, step ApprovedStep) (Recei
 		if provisionErr != nil {
 			return Receipt{Status: "failed", ElapsedMS: elapsedSince(start, c.Now), Simulated: false, Capability: step.Action, Tool: choice.Tool, ExitCode: -1, ErrorZh: provisionErr.Error()}, nil
 		}
-		c.mu.Lock()
-		if c.Inventory.Found == nil {
-			c.Inventory.Found = make(map[string]toolbox.FoundTool)
-		}
-		c.Inventory.Found[choice.Tool] = found
-		c.mu.Unlock()
+		c.Inventory.SetTool(choice.Tool, found)
 		choice.Path = found.Path
 		provisioned = true
 		provisionMethod = choice.Recipe.Method

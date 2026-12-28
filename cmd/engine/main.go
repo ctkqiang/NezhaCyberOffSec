@@ -170,7 +170,7 @@ func runServe(args []string) error {
 		if err != nil {
 			return fmt.Errorf("启动被拒绝：工具环境盘点失败：%w", err)
 		}
-		foundCount := len(inventory.Found)
+		foundCount := len(inventory.ListTools())
 		missing := inventory.MissingTools(toolbox.DefaultRegistry())
 		fmt.Printf("真实执行模式：工具盘点完成（已定位 %d 个工具，缺失 %d 个）\n", foundCount, len(missing))
 		if len(missing) > 0 {
