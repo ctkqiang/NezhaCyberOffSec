@@ -297,3 +297,47 @@ func TestExpandPlaceholder(t *testing.T) {
 		t.Fatalf("归因头占位符识别错误：%q %v", got, needsHeader)
 	}
 }
+
+// TestChunkWriterThrottling 验证输出分块的节流、序号递增与上限。
+func TestChunkWriterThrottling(t *testing.T) {
+	ex := &CommandExecutor{}
+	var got []string
+	var seqs []int
+	ex.OnOutput = func(runID, stepID string, seq int, chunk []byte) {
+		if runID != "run-1" || stepID != "step-1" {
+			t.Fatalf("回调标识错误：%s %s", runID, stepID)
+		}
+		got = append(got, string(chunk))
+		seqs = append(seqs, seq)
+	}
+	writer := newChunkWriter(ex, "run-1", "step-1")
+	// 写 2000 字节 → 每 512 字节一次分块，共 3 次（512*3=1536），剩余 464 字节待 Finish
+	for i := 0; i < 2000; i++ {
+		if _, err := writer.Write([]byte("a")); err != nil {
+			t.Fatalf("写入失败：%v", err)
+		}
+	}
+	if len(got) != 3 {
+		t.Fatalf("预期 3 次分块回调，实际 %d", len(got))
+	}
+	writer.Finish()
+	if len(got) != 4 {
+		t.Fatalf("Finish 后预期 4 次分块回调，实际 %d", len(got))
+	}
+	if len(got[3]) != 464 {
+		t.Fatalf("尾部分块长度错误：%d", len(got[3]))
+	}
+	for i, seq := range seqs {
+		if seq != i {
+			t.Fatalf("序号不连续：%v", seqs)
+		}
+	}
+	// 超上限后丢弃：继续写入不再回调
+	for i := 0; i < chunkFlushBytes*maxChunksPerStep; i++ {
+		_, _ = writer.Write([]byte("x"))
+	}
+	writer.Finish()
+	if len(got) > maxChunksPerStep {
+		t.Fatalf("分块回调超过上限：%d", len(got))
+	}
+}

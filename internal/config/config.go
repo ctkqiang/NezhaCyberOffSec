@@ -29,12 +29,12 @@ const ExecutorModeStub = "stub"
 const ExecutorModeReal = "real"
 
 type ExecutorConfig struct {
-	Mode        string `yaml:"mode"`         // stub | real
-	Timeout     string `yaml:"timeout"`      // 单步骤执行超时，如 10m
-	ArtifactDir string `yaml:"artifact_dir"` // 产物落盘根目录
-	ToolPrefix  string `yaml:"tool_prefix"`  // 临时工具前缀基目录（每运行追加 <run_id>/toolbin）
-	Wordlist    string `yaml:"wordlist"`     // 目录枚举词表路径（可选）
-	AutoProvision bool `yaml:"auto_provision"` // 缺失工具自动安装（默认 false）
+	Mode          string `yaml:"mode"`           // stub | real
+	Timeout       string `yaml:"timeout"`        // 单步骤执行超时，如 10m
+	ArtifactDir   string `yaml:"artifact_dir"`   // 产物落盘根目录
+	ToolPrefix    string `yaml:"tool_prefix"`    // 临时工具前缀基目录（每运行追加 <run_id>/toolbin）
+	Wordlist      string `yaml:"wordlist"`       // 目录枚举词表路径（可选）
+	AutoProvision bool   `yaml:"auto_provision"` // 缺失工具自动安装（默认 false）
 
 	TimeoutDuration time.Duration `yaml:"-"`
 }

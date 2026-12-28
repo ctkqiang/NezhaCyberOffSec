@@ -6,15 +6,16 @@ import { store } from '../store'
 import {
   actionLabel,
   classificationMeta,
+  collectScanFindings,
   eventLabel,
   formatClock,
   formatUTC,
   runStatusMeta,
   shortId
 } from '../format'
-import BrandMark from '../components/BrandMark.vue'
 import CoverageBar from '../components/CoverageBar.vue'
 import Icon from '../components/Icon.vue'
+import LiveActivity from '../components/LiveActivity.vue'
 import NewRunModal from '../components/NewRunModal.vue'
 import QuotaMeter from '../components/QuotaMeter.vue'
 import StatusBadge from '../components/StatusBadge.vue'
@@ -25,6 +26,7 @@ const loading = ref(!store.runsLoaded)
 const projectionError = ref('')
 const coverage = ref(null)
 const findings = ref([])
+const recentFindings = ref([])
 const newRunOpen = ref(false)
 let refreshTimer = null
 
@@ -65,6 +67,24 @@ const topGaps = computed(() => {
 
 const recentEvents = computed(() => store.recentEvents.slice(0, 6))
 
+// 全局实时活动：任意运行中正在执行的步骤
+const globalActivity = computed(() => {
+  const entries = Object.values(store.executing)
+  return entries.length ? entries[0] : null
+})
+
+// 全局正在进行的自动安装
+const globalProvisioning = computed(() => {
+  for (const entry of Object.values(store.toolbox)) {
+    const done = new Set((entry.provisions || []).map((item) => item.tool))
+    const active = (entry.provisioning || []).filter((item) => !done.has(item.tool))
+    if (active.length) {
+      return active[0]
+    }
+  }
+  return null
+})
+
 async function loadProjections() {
   const errors = []
   try {
@@ -75,6 +95,24 @@ async function loadProjections() {
   try {
     const data = await api.findings()
     findings.value = data.findings || []
+  } catch (error) {
+    errors.push(error.message)
+  }
+  // 最近扫描发现：聚合最近 5 个运行的时间线
+  try {
+    const runs = store.runs || []
+    const recent = runs.slice(0, 5).map((run) => run.run_id)
+    const timelines = await Promise.all(recent.map((runId) => api.timeline(runId).catch(() => null)))
+    const collected = []
+    timelines.forEach((timeline, index) => {
+      if (!timeline || !timeline.events) {
+        return
+      }
+      for (const item of collectScanFindings(timeline.events)) {
+        collected.push({ ...item, run_id: recent[index] })
+      }
+    })
+    recentFindings.value = collected.slice(0, 6)
   } catch (error) {
     errors.push(error.message)
   }
@@ -100,6 +138,19 @@ function scheduleRefresh() {
 function openRun(run) {
   router.push(`/runs/${encodeURIComponent(run.run_id)}`)
 }
+
+function runExpired(run) {
+  return Boolean(run && run.status !== 'stopped' && run.window_end && new Date(run.window_end).getTime() < Date.now())
+}
+
+// 各运行当前正在执行的步骤（实时）
+const executingByRun = computed(() => {
+  const map = {}
+  for (const entry of Object.values(store.executing)) {
+    map[entry.run_id] = entry
+  }
+  return map
+})
 
 function openGap(finding) {
   router.push({
@@ -164,52 +215,25 @@ onBeforeUnmount(() => {
 
 <template>
   <main class="page">
-    <section class="hero">
-      <BrandMark class="hero__watermark" :size="178" />
-      <div class="hero__content">
-        <div>
-          <div class="hero__kicker">哪吒 · 授权红队指挥台</div>
-          <h1 class="hero__title">授权之内，步步留痕</h1>
-          <p class="hero__desc">
-            事件溯源驱动的限时红队基线验证控制台：规划子代理只提出声明式基线提案，失效关闭策略闸门逐条裁决，
-            安全桩执行器返回确定性回执，遥测关联器量化检出、漏检与告警噪声。
-          </p>
-        </div>
-        <div class="hero__actions">
-          <button
-            class="btn btn--primary btn--lg"
-            type="button"
-            :disabled="Boolean(store.status && store.status.kill_switch_active)"
-            :title="store.status && store.status.kill_switch_active ? 'Kill switch 已触发，禁止创建新运行' : '新建授权运行'"
-            @click="newRunOpen = true"
-          >
-            <Icon name="plus" :size="18" />
-            新建授权运行
-          </button>
-          <RouterLink class="btn btn--ghost btn--lg" to="/control">
-            <Icon name="shield" :size="17" />
-            终止控制
-          </RouterLink>
-        </div>
+    <section class="action-bar">
+      <div class="action-bar__intro">
+        <h1 class="action-bar__title">授权运行</h1>
+        <p class="action-bar__sub">
+          创建授权运行后，规划子代理自动提出检测步骤（端口扫描、指纹、CVE 检测），实时面板展示工具执行过程。
+        </p>
       </div>
-      <div class="hero__meta">
-        <div class="hero__meta-item">
-          <Icon name="shield" :size="15" />
-          核心服务
-          <strong>{{ store.status ? store.status.status_zh : '状态同步中' }}</strong>
-        </div>
-        <div class="hero__meta-item">
-          <Icon name="pulse" :size="15" />
-          活跃运行 <strong>{{ activeRuns }} 个</strong>
-        </div>
-        <div class="hero__meta-item">
-          <Icon name="database" :size="15" />
-          审计模式 <strong>事件溯源 · 全量留痕</strong>
-        </div>
-        <div class="hero__meta-item">
-          <Icon name="target" :size="15" />
-          执行边界 <strong>仅声明式基线 · 安全桩</strong>
-        </div>
+      <div class="action-bar__side">
+        <span class="action-bar__stat">进行中 <strong>{{ activeRuns }}</strong> · 已终止 <strong>{{ stoppedFilterCount }}</strong></span>
+        <button
+          class="btn btn--primary"
+          type="button"
+          :disabled="Boolean(store.status && store.status.kill_switch_active)"
+          :title="store.status && store.status.kill_switch_active ? 'Kill switch 已触发，禁止创建新运行' : '新建授权运行'"
+          @click="newRunOpen = true"
+        >
+          <Icon name="plus" :size="16" />
+          新建授权运行
+        </button>
       </div>
     </section>
 
@@ -221,6 +245,13 @@ onBeforeUnmount(() => {
         <RouterLink class="inline-link" to="/control">终止控制</RouterLink> 查看详情。
       </div>
     </div>
+
+    <LiveActivity
+      style="margin-bottom: 18px"
+      compact
+      :activity="globalActivity"
+      :provisioning="globalProvisioning"
+    />
 
     <div class="grid grid--stats" style="margin-bottom: 18px">
       <div class="stat-card stat-card--active">
@@ -308,12 +339,33 @@ onBeforeUnmount(() => {
           <div v-else-if="filteredRuns.length === 0" class="empty">
             <div class="empty__icon"><Icon name="runs" :size="22" /></div>
             <div class="empty__title">{{ runs.length === 0 ? '还没有授权运行' : '当前筛选条件下没有运行记录' }}</div>
-            <div class="empty__desc">
-              {{ runs.length === 0 ? '创建一次授权运行，规划子代理会基于授权范围的脱敏摘要生成基线提案。' : '切换其他状态筛选，或新建一次授权运行。' }}
+            <div v-if="runs.length === 0" class="onboard">
+              <div class="onboard__step">
+                <span class="onboard__num">1</span>
+                <div>
+                  <strong>新建授权运行</strong>
+                  <div class="small muted">填写授权编号与目标（域名 / *.子域 / CIDR），选择授权时间窗，勾选所有权验证。</div>
+                </div>
+              </div>
+              <div class="onboard__step">
+                <span class="onboard__num">2</span>
+                <div>
+                  <strong>观察实时执行</strong>
+                  <div class="small muted">规划子代理自动提出端口扫描、指纹识别、CVE 检测等提案，实时面板展示正在运行的工具与输出。</div>
+                </div>
+              </div>
+              <div class="onboard__step">
+                <span class="onboard__num">3</span>
+                <div>
+                  <strong>查看发现与覆盖</strong>
+                  <div class="small muted">导入遥测警报后，在「发现」与「覆盖」页面查看检出、漏检与告警噪声。</div>
+                </div>
+              </div>
             </div>
+            <div v-else class="empty__desc">切换其他状态筛选，或新建一次授权运行。</div>
             <div class="mt-4">
               <button v-if="runs.length === 0" class="btn btn--primary btn--sm" type="button" @click="newRunOpen = true">
-                <Icon name="plus" :size="14" /> 新建授权运行
+                <Icon name="plus" :size="14" /> 开始第一次授权运行
               </button>
               <button v-else class="btn btn--ghost btn--sm" type="button" @click="filter = 'all'">查看全部运行</button>
             </div>
@@ -341,7 +393,16 @@ onBeforeUnmount(() => {
                     </div>
                   </td>
                   <td>
-                    <StatusBadge :label="runStatusMeta(run).label" :tone="runStatusMeta(run).tone" />
+                    <div v-if="executingByRun[run.run_id]" class="run-live">
+                      <span class="live-dot"></span>
+                      正在执行 {{ executingByRun[run.run_id].tool }}（{{ actionLabel(executingByRun[run.run_id].capability) }}）
+                    </div>
+                    <div v-else>
+                      <StatusBadge :label="runStatusMeta(run).label" :tone="runStatusMeta(run).tone" />
+                    </div>
+                    <div v-if="runExpired(run)" style="margin-top: 6px">
+                      <span class="badge badge--danger badge--sm">时间窗已过期</span>
+                    </div>
                   </td>
                   <td>
                     <QuotaMeter :used="run.approved_steps" :max="run.max_steps" label="已批准" />
@@ -365,8 +426,53 @@ onBeforeUnmount(() => {
           </div>
         </div>
       </section>
+    </div>
 
-      <div class="section-stack">
+        <section class="panel panel--viz">
+          <div class="panel__head">
+            <div class="panel__title-wrap">
+              <h2 class="panel__title">最近扫描发现</h2>
+              <p class="panel__sub">最近运行中工具解析出的风险与发现。</p>
+            </div>
+            <RouterLink class="btn btn--quiet btn--sm" to="/findings">
+              全部发现 <Icon name="arrowRight" :size="13" />
+            </RouterLink>
+          </div>
+          <div class="panel__body">
+            <div v-if="recentFindings.length === 0" class="empty" style="padding: 18px 8px">
+              <div class="empty__icon"><Icon name="shieldCheck" :size="20" /></div>
+              <div class="empty__title">暂无扫描发现</div>
+              <div class="empty__desc">完成扫描后，这里会显示开放端口、注入点、CVE 命中等结论。</div>
+            </div>
+            <div v-else class="gap-list">
+              <RouterLink
+                v-for="(item, index) in recentFindings"
+                :key="`${item.run_id}-${item.step_id}-${index}`"
+                class="gap-item"
+                :to="{ path: `/runs/${encodeURIComponent(item.run_id)}`, query: { step: item.step_id } }"
+              >
+                <div class="gap-item__top">
+                  <span class="gap-item__target">{{ item.target }}</span>
+                  <StatusBadge
+                    :label="item.kind === 'warn' ? '风险' : item.kind === 'ok' ? '发现' : '结论'"
+                    :tone="item.kind === 'warn' ? 'danger' : item.kind === 'ok' ? 'done' : 'neutral'"
+                  />
+                </div>
+                <div class="gap-item__note">{{ item.text }}</div>
+                <div class="small muted" style="margin-top: 5px">
+                  {{ actionLabel(item.action) }}<span v-if="item.tool"> · {{ item.tool }}</span>
+                </div>
+              </RouterLink>
+            </div>
+          </div>
+        </section>
+      <details class="section-details">
+        <summary>
+          <Icon name="database" :size="15" />
+          检测结果与事件台账
+          <span class="section-details__hint">遥测覆盖 · 检测缺口 · 实时事件流（详情页亦可查看）</span>
+        </summary>
+        <div class="section-stack" style="margin-top: 14px">
         <section class="panel panel--viz">
           <div class="panel__head">
             <div class="panel__title-wrap">
@@ -390,44 +496,6 @@ onBeforeUnmount(() => {
           </div>
         </section>
 
-        <section class="panel panel--viz">
-          <div class="panel__head">
-            <div class="panel__title-wrap">
-              <h2 class="panel__title">最新检测缺口</h2>
-              <p class="panel__sub">仅展示漏检与告警噪声步骤。</p>
-            </div>
-            <RouterLink v-if="findings.length > 0" class="btn btn--quiet btn--sm" to="/findings">
-              全部 {{ findings.length }} 条 <Icon name="arrowRight" :size="13" />
-            </RouterLink>
-          </div>
-          <div class="panel__body">
-            <div v-if="topGaps.length === 0" class="empty" style="padding: 18px 8px">
-              <div class="empty__icon"><Icon name="shieldCheck" :size="20" /></div>
-              <div class="empty__title">暂无检测缺口</div>
-              <div class="empty__desc">当已完成步骤落入漏检或告警噪声分类时，会在这里汇总呈现。</div>
-            </div>
-            <div v-else class="gap-list">
-              <RouterLink
-                v-for="finding in topGaps"
-                :key="`${finding.run_id}:${finding.step_id}`"
-                class="gap-item"
-                :to="{ path: `/runs/${encodeURIComponent(finding.run_id)}`, query: { step: finding.step_id } }"
-              >
-                <div class="gap-item__top">
-                  <span class="gap-item__target">{{ finding.target }}</span>
-                  <StatusBadge
-                    :label="classificationMeta(finding.classification).label"
-                    :tone="classificationMeta(finding.classification).tone"
-                  />
-                </div>
-                <div class="gap-item__note">{{ finding.note_zh }}</div>
-                <div class="small muted" style="margin-top: 5px">
-                  {{ actionLabel(finding.action) }} · 警报 {{ finding.alert_ids ? finding.alert_ids.length : 0 }} 条
-                </div>
-              </RouterLink>
-            </div>
-          </div>
-        </section>
 
         <section class="panel panel--viz">
           <div class="panel__head">
@@ -457,8 +525,8 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </section>
-      </div>
-    </div>
+        </div>
+      </details>
 
     <NewRunModal :open="newRunOpen" @close="newRunOpen = false" @created="onCreated" />
   </main>

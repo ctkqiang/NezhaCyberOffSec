@@ -31,6 +31,13 @@ type CommandExecutor struct {
 	// ProvisionerFor 按运行返回独立安装器（每运行一个临时前缀，互不踩踏）。
 	ProvisionerFor func(runID string) *toolbox.Provisioner
 
+	// OnStart 在命令真实启动前回调（供引擎写入 step.executing 事件）。
+	OnStart func(info StartInfo)
+	// OnOutput 以节流分块回调执行输出（供控制台实时展示；seq 从 0 递增）。
+	OnOutput func(runID, stepID string, seq int, chunk []byte)
+	// OnProvision 在自动安装开始前回调（供引擎写入 toolbox.provisioning 事件）。
+	OnProvision func(runID, tool, method, pkg string)
+
 	Secret      []byte
 	Timeout     time.Duration // 单步骤执行超时（默认 10 分钟）
 	ArtifactDir string        // 输出落盘根目录
@@ -41,6 +48,16 @@ type CommandExecutor struct {
 	Now            func() time.Time
 
 	mu sync.Mutex // 序列化盘点变更与自动安装
+}
+
+// StartInfo 描述一次即将开始的真实执行。
+type StartInfo struct {
+	RunID      string
+	StepID     string
+	Tool       string
+	Capability string
+	Target     string
+	Argv       []string
 }
 
 // NewCommandExecutor 构造真实执行器；registry/inventory 为空时使用内置目录与空清单。
@@ -95,6 +112,9 @@ func (c *CommandExecutor) Execute(ctx context.Context, step ApprovedStep) (Recei
 		if provisioner == nil {
 			return Receipt{Status: "unavailable", ElapsedMS: elapsedSince(start, c.Now), Simulated: false, Capability: step.Action, Tool: choice.Tool, ExitCode: -1, ErrorZh: "需要自动安装工具但未配置安装器"}, nil
 		}
+		if c.OnProvision != nil {
+			c.OnProvision(step.RunID, choice.Tool, choice.Recipe.Method, choice.Recipe.Package)
+		}
 		found, provisionErr := provisioner.Provision(ctx, choice.Tool)
 		if provisionErr != nil {
 			return Receipt{Status: "failed", ElapsedMS: elapsedSince(start, c.Now), Simulated: false, Capability: step.Action, Tool: choice.Tool, ExitCode: -1, ErrorZh: provisionErr.Error()}, nil
@@ -141,10 +161,16 @@ func (c *CommandExecutor) Execute(ctx context.Context, step ApprovedStep) (Recei
 	defer outFile.Close()
 	hasher := sha256.New()
 	buffer := &limitedBuffer{limit: maxBufferBytes}
-	cmd.Stdout = io.MultiWriter(hasher, outFile, buffer)
-	cmd.Stderr = io.MultiWriter(hasher, outFile, buffer)
+	chunks := newChunkWriter(c, step.RunID, step.StepID)
+	cmd.Stdout = io.MultiWriter(hasher, outFile, buffer, chunks)
+	cmd.Stderr = io.MultiWriter(hasher, outFile, buffer, chunks)
 
+	if c.OnStart != nil {
+		argvCopy := append([]string(nil), argv...)
+		c.OnStart(StartInfo{RunID: step.RunID, StepID: step.StepID, Tool: choice.Tool, Capability: step.Action, Target: step.Target, Argv: argvCopy})
+	}
 	runErr := cmd.Run()
+	chunks.Finish()
 	exitCode := 0
 	if cmd.ProcessState != nil {
 		exitCode = cmd.ProcessState.ExitCode()
@@ -276,6 +302,57 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 
 func (b *limitedBuffer) String() string {
 	return strings.TrimSpace(b.buf.String())
+}
+
+// chunkFlushBytes 是输出分块的触发阈值；达到该字节数即回调一次。
+const chunkFlushBytes = 512
+
+// maxChunksPerStep 是单步骤输出分块的回调上限。
+const maxChunksPerStep = 200
+
+// chunkWriter 把执行输出按字节阈值节流分块后回调给 OnOutput。
+type chunkWriter struct {
+	executor  *CommandExecutor
+	runID     string
+	stepID    string
+	buf       []byte
+	seq       int
+	chunks    int
+	discarded bool
+}
+
+func newChunkWriter(executor *CommandExecutor, runID, stepID string) *chunkWriter {
+	return &chunkWriter{executor: executor, runID: runID, stepID: stepID}
+}
+
+func (w *chunkWriter) Write(p []byte) (int, error) {
+	w.buf = append(w.buf, p...)
+	if len(w.buf) >= chunkFlushBytes {
+		w.flush()
+	}
+	return len(p), nil
+}
+
+func (w *chunkWriter) flush() {
+	if len(w.buf) == 0 {
+		return
+	}
+	if !w.discarded {
+		if w.chunks >= maxChunksPerStep {
+			w.discarded = true
+		} else if w.executor.OnOutput != nil {
+			chunk := append([]byte(nil), w.buf...)
+			w.executor.OnOutput(w.runID, w.stepID, w.seq, chunk)
+			w.seq++
+		}
+		w.chunks++
+	}
+	w.buf = w.buf[:0]
+}
+
+// Finish 冲刷剩余缓冲（命令结束时调用）。
+func (w *chunkWriter) Finish() {
+	w.flush()
 }
 
 func elapsedSince(start time.Time, now func() time.Time) int64 {

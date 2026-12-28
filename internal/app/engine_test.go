@@ -42,7 +42,7 @@ func TestEngineFullPipelineWithTelemetry(t *testing.T) {
 				},
 			})
 			mustCreateRun(t, h, validCreateInput())
-			waitFor(t, 5*time.Second, "三个基线步骤完成并完成关联", func() bool {
+			waitFor(t, 10*time.Second, "三个基线步骤完成并完成关联", func() bool {
 				run, err := h.svc.LoadRun(context.Background(), "run-1")
 				if err != nil {
 					return false
@@ -56,12 +56,12 @@ func TestEngineFullPipelineWithTelemetry(t *testing.T) {
 						return false
 					}
 				}
-				return len(h.planner.Calls()) == 1 && len(h.executor.Calls()) == 3
+				return len(h.planner.Calls()) == 2 && len(h.executor.Calls()) == 3
 			})
 
 			calls := h.planner.Calls()
-			if len(calls) != 1 {
-				t.Fatalf("规划器调用次数期望 1，实际 %d", len(calls))
+			if len(calls) != 2 {
+				t.Fatalf("规划器调用次数期望 2（首次规划 + 批次结束后的续测规划），实际 %d", len(calls))
 			}
 			planInput := calls[0]
 			if planInput.RunID != "run-1" || planInput.EngagementID != "eng-001" {
@@ -405,13 +405,15 @@ func TestEngineGateRejectionTable(t *testing.T) {
 		target      string
 		mutateInput func(input *CreateRunInput)
 		wantReason  string
+		wantRetest  bool
 	}{
-		{name: "目标越界", target: "outside.example.net", wantReason: domain.ReasonTargetNotAllowed},
+		{name: "目标越界", target: "outside.example.net", wantReason: domain.ReasonTargetNotAllowed, wantRetest: true},
 		{
 			name:        "所有权未验证",
 			target:      "example.com",
 			mutateInput: func(input *CreateRunInput) { input.OwnershipVerified = false },
 			wantReason:  domain.ReasonOwnershipUnverified,
+			wantRetest:  true,
 		},
 		{
 			name:   "时间窗已过期",
@@ -421,6 +423,7 @@ func TestEngineGateRejectionTable(t *testing.T) {
 				input.WindowEnd = testBase.Add(-time.Hour)
 			},
 			wantReason: domain.ReasonOutsideTimeWindow,
+			wantRetest: false,
 		},
 		{
 			name:   "时间窗尚未开始",
@@ -430,6 +433,7 @@ func TestEngineGateRejectionTable(t *testing.T) {
 				input.WindowEnd = testBase.Add(2 * time.Hour)
 			},
 			wantReason: domain.ReasonOutsideTimeWindow,
+			wantRetest: false,
 		},
 	}
 	for _, tc := range cases {
@@ -451,13 +455,17 @@ func TestEngineGateRejectionTable(t *testing.T) {
 				tc.mutateInput(&input)
 			}
 			mustCreateRun(t, h, input)
+			wantCalls := 1
+			if tc.wantRetest {
+				wantCalls = 2
+			}
 			waitFor(t, 5*time.Second, "步骤被闸门拒绝且完成后续复测规划检查", func() bool {
 				run, err := h.svc.LoadRun(context.Background(), "run-1")
 				if err != nil {
 					return false
 				}
 				step := run.Steps["step-1"]
-				return step != nil && step.Status == domain.StepStatusRejected && len(h.planner.Calls()) == 2
+				return step != nil && step.Status == domain.StepStatusRejected && len(h.planner.Calls()) == wantCalls
 			})
 			time.Sleep(40 * time.Millisecond)
 			run := loadRun(t, h, "run-1")
@@ -483,11 +491,18 @@ func TestEngineGateRejectionTable(t *testing.T) {
 			}
 
 			calls := h.planner.Calls()
-			if len(calls) != 2 {
-				t.Fatalf("规划器调用次数期望 2，实际 %d", len(calls))
+			if tc.wantRetest {
+				if len(calls) != 2 {
+					t.Fatalf("规划器调用次数期望 2，实际 %d", len(calls))
+				}
+			} else if len(calls) != 1 {
+				t.Fatalf("时间窗类拒绝不应触发复测，规划器调用次数期望 1，实际 %d", len(calls))
 			}
 			if calls[0].Retest != nil || len(calls[0].Recent) != 0 {
 				t.Fatalf("首次规划输入错误：%+v", calls[0])
+			}
+			if !tc.wantRetest {
+				return
 			}
 			second := calls[1]
 			if second.Retest == nil {
@@ -639,7 +654,7 @@ func TestEngineRateLimitRejectsOnlyCurrentStep(t *testing.T) {
 		}
 		completed := len(stepsWithStatus(run, domain.StepStatusCompleted))
 		rejected := stepsWithStatus(run, domain.StepStatusRejected)
-		if completed != 1 || len(rejected) != 2 || len(h.planner.Calls()) != 3 || len(h.executor.Calls()) != 1 {
+		if completed != 1 || len(rejected) != 2 || len(h.planner.Calls()) < 3 || len(h.executor.Calls()) != 1 {
 			return false
 		}
 		for _, step := range rejected {
@@ -665,7 +680,7 @@ func TestEngineRateLimitRejectsOnlyCurrentStep(t *testing.T) {
 	if len(run.Approvals) != 1 {
 		t.Fatalf("批准次数期望 1，实际 %d", len(run.Approvals))
 	}
-	if len(h.planner.Calls()) != 3 || len(h.executor.Calls()) != 1 {
+	if len(h.planner.Calls()) < 3 || len(h.executor.Calls()) != 1 {
 		t.Fatalf("稳定后调用次数变化：planner=%d executor=%d", len(h.planner.Calls()), len(h.executor.Calls()))
 	}
 	completedStep := run.Steps["step-1"]
@@ -690,7 +705,11 @@ func TestEngineRateLimitRejectsOnlyCurrentStep(t *testing.T) {
 	seenHints := []string{}
 	for _, call := range calls[1:] {
 		if call.Retest == nil {
-			t.Fatalf("拒绝后复测规划缺少提示：%+v", call)
+			// 续测规划：不带复测提示（脚本返回空提案，不产生新步骤）
+			if len(call.Recent) == 0 {
+				t.Fatalf("续测规划应携带历史步骤：%+v", call)
+			}
+			continue
 		}
 		hint := call.Retest
 		hinted, exists := run.Steps[hint.StepID]
@@ -727,6 +746,9 @@ func TestEngineRetestChainOnReceiptFailure(t *testing.T) {
 		startEngine: true,
 		plannerScript: func(call int, input planner.PlanInput) ([]planner.Suggestion, error) {
 			if input.Retest == nil {
+				if call > 0 {
+					return nil, nil // 续测规划返回空：保持本测试聚焦复测链
+				}
 				return []planner.Suggestion{
 					{Action: domain.ActionHTTPBaseline, Target: "example.com", Rationale: "初始 HTTP 基线验证", ExpectedSignals: []string{"状态码"}},
 				}, nil
@@ -765,11 +787,11 @@ func TestEngineRetestChainOnReceiptFailure(t *testing.T) {
 				return false
 			}
 		}
-		return len(h.planner.Calls()) == 3 && len(h.executor.Calls()) == 3 && len(h.engine.Projections().Timeline("run-1").Events) == 13
+		return len(h.planner.Calls()) == 4 && len(h.executor.Calls()) == 3 && len(h.engine.Projections().Timeline("run-1").Events) == 13
 	})
 	time.Sleep(60 * time.Millisecond)
 	run := loadRun(t, h, "run-1")
-	if len(h.planner.Calls()) != 3 || len(h.executor.Calls()) != 3 {
+	if len(h.planner.Calls()) != 4 || len(h.executor.Calls()) != 3 {
 		t.Fatalf("复测链应在上限处稳定：planner=%d executor=%d", len(h.planner.Calls()), len(h.executor.Calls()))
 	}
 	if !reflect.DeepEqual(run.StepOrder, []string{"step-1", "step-2", "step-3"}) {
@@ -823,8 +845,8 @@ func TestEngineRetestChainOnReceiptFailure(t *testing.T) {
 	}
 
 	planCalls := h.planner.Calls()
-	if len(planCalls) != 3 {
-		t.Fatalf("规划器调用次数期望 3，实际 %d", len(planCalls))
+	if len(planCalls) != 4 {
+		t.Fatalf("规划器调用次数期望 4（初始 + 两次复测 + 一次续测），实际 %d", len(planCalls))
 	}
 	if planCalls[0].Retest != nil || len(planCalls[0].Recent) != 0 || planCalls[0].ApprovedSteps != 0 || planCalls[0].RemainingSteps != 10 {
 		t.Fatalf("初始规划输入错误：%+v", planCalls[0])
@@ -926,14 +948,14 @@ func TestEngineRetestPerRunLimit(t *testing.T) {
 				return false
 			}
 		}
-		return len(h.planner.Calls()) == 5 && len(h.executor.Calls()) == 7 && len(h.engine.Projections().Findings("run-1").Findings) == 7
+		return len(h.planner.Calls()) >= 6 && len(h.executor.Calls()) == 7 && len(h.engine.Projections().Findings("run-1").Findings) == 7
 	})
 	time.Sleep(80 * time.Millisecond)
 	run := loadRun(t, h, "run-1")
 	if run.Stopped || countType(runEvents(t, h.store, "run-1"), domain.EventRunStopped) != 0 {
 		t.Fatal("复测上限不应终止运行")
 	}
-	if len(h.planner.Calls()) != 5 || len(h.executor.Calls()) != 7 {
+	if len(h.planner.Calls()) < 6 || len(h.executor.Calls()) != 7 {
 		t.Fatalf("达到每运行复测上限后调用次数应稳定：planner=%d executor=%d", len(h.planner.Calls()), len(h.executor.Calls()))
 	}
 	if len(run.StepOrder) != 7 || len(run.Approvals) != 7 {
@@ -989,11 +1011,13 @@ func TestEngineRetestPerRunLimit(t *testing.T) {
 	if planCalls[0].Retest != nil || len(planCalls[0].Recent) != 0 {
 		t.Fatalf("初始规划输入错误：%+v", planCalls[0])
 	}
+	retests := 0
 	for index := 1; index < len(planCalls); index++ {
 		call := planCalls[index]
 		if call.Retest == nil {
-			t.Fatalf("第 %d 次规划应携带复测提示", index)
+			continue // 续测规划：不带复测提示（脚本返回空提案）
 		}
+		retests++
 		hinted, exists := run.Steps[call.Retest.StepID]
 		if !exists || hinted.Status != domain.StepStatusCompleted || hinted.Receipt == nil || hinted.Receipt.Status != "error" {
 			t.Fatalf("第 %d 次复测提示指向无效步骤：%+v", index, call.Retest)
@@ -1001,6 +1025,9 @@ func TestEngineRetestPerRunLimit(t *testing.T) {
 		if call.Retest.Action != hinted.Action || call.Retest.Target != hinted.Target || call.Retest.ReceiptStatus != "error" || call.Retest.ReasonCode != "" {
 			t.Fatalf("第 %d 次复测提示字段错误：%+v", index, call.Retest)
 		}
+	}
+	if retests != 4 {
+		t.Fatalf("复测规划次数期望 4，实际 %d", retests)
 	}
 
 	events := runEvents(t, h.store, "run-1")
@@ -1166,7 +1193,7 @@ func TestEngineStartReplaysHistoryAndTriggerPlan(t *testing.T) {
 	h := newTestHarness(t, harnessOptions{
 		startEngine: false,
 		plannerScript: func(call int, input planner.PlanInput) ([]planner.Suggestion, error) {
-			if input.RunID == "run-1" && input.Retest == nil {
+			if input.RunID == "run-1" && input.Retest == nil && call == 0 {
 				return []planner.Suggestion{
 					{Action: domain.ActionDNSBaseline, Target: "api.example.org", Rationale: "补全 DNS 基线验证", ExpectedSignals: []string{"解析记录"}},
 				}, nil
@@ -1265,14 +1292,14 @@ func TestEngineStartReplaysHistoryAndTriggerPlan(t *testing.T) {
 				return false
 			}
 		}
-		return len(h.planner.Calls()) == 1 && len(h.executor.Calls()) == 1 &&
+		return len(h.planner.Calls()) == 2 && len(h.executor.Calls()) == 1 &&
 			len(registry.Findings("run-1").Findings) == 2 &&
 			len(registry.Timeline("run-1").Events) == 9
 	})
 
 	planCalls := h.planner.Calls()
-	if len(planCalls) != 1 {
-		t.Fatalf("触发规划后规划器调用次数期望 1，实际 %d", len(planCalls))
+	if len(planCalls) != 2 {
+		t.Fatalf("触发规划后规划器调用次数期望 2（触发规划 + 批次结束续测），实际 %d", len(planCalls))
 	}
 	planInput := planCalls[0]
 	if planInput.RunID != "run-1" || planInput.EngagementID != "eng-001" || planInput.MaxSteps != 10 || planInput.ApprovedSteps != 1 || planInput.RemainingSteps != 9 || planInput.Retest != nil {

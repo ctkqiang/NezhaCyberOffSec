@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"nezha_cyber_offsec/internal/bus"
 	"nezha_cyber_offsec/internal/domain"
 )
 
@@ -1306,5 +1307,204 @@ func TestServiceCompleteStepRealReceipt(t *testing.T) {
 	got := run.Steps[step.StepID].Receipt
 	if got == nil || got.Tool != "rustscan" || got.Simulated || got.OutputHash != strings.Repeat("ab", 32) {
 		t.Fatalf("真实回执未完整保存：%+v", got)
+	}
+}
+
+// TestServiceExecutionEvents 验证执行开始与输出分块事件的写入、校验与限流。
+func TestServiceExecutionEvents(t *testing.T) {
+	h := newTestHarness(t, harnessOptions{})
+	mustCreateRun(t, h, validCreateInput())
+	step := mustPropose(t, h, validProposal("run-1"))
+	if got := mustApprove(t, h, "run-1", step.StepID); got.Status != domain.StepStatusApproved {
+		t.Fatalf("步骤未获批准：%+v", got)
+	}
+	// 输出分块必须先于执行开始 → 报错
+	err := h.svc.AppendStepOutput(context.Background(), AppendOutputInput{RunID: "run-1", StepID: step.StepID, Seq: 0, Chunk: "早产输出"})
+	if err == nil || !strings.Contains(err.Error(), "尚未开始执行") {
+		t.Fatalf("预期「尚未开始执行」错误，实际 %v", err)
+	}
+	begin := BeginExecutionInput{
+		RunID: "run-1", StepID: step.StepID, Tool: "rustscan", Capability: "port_scan_tcp",
+		Target: "example.com", Argv: []string{"-a", "example.com", "--ulimit", "5000"},
+	}
+	if err := h.svc.BeginExecution(context.Background(), begin); err != nil {
+		t.Fatalf("写入执行开始事件失败：%v", err)
+	}
+	// 重复开始 → 聚合报错
+	if err := h.svc.BeginExecution(context.Background(), begin); err == nil || !strings.Contains(err.Error(), "重复开始执行") {
+		t.Fatalf("预期重复开始执行错误，实际 %v", err)
+	}
+	if err := h.svc.AppendStepOutput(context.Background(), AppendOutputInput{RunID: "run-1", StepID: step.StepID, Seq: 0, Chunk: "Open 10.0.0.1:80"}); err != nil {
+		t.Fatalf("写入输出分块失败：%v", err)
+	}
+	// 超限分块：写入 maxOutputChunksPerStep 条后静默忽略
+	for seq := 1; seq <= maxOutputChunksPerStep+5; seq++ {
+		if err := h.svc.AppendStepOutput(context.Background(), AppendOutputInput{RunID: "run-1", StepID: step.StepID, Seq: seq, Chunk: "x"}); err != nil {
+			t.Fatalf("第 %d 条分块写入失败：%v", seq, err)
+		}
+	}
+	run, err := h.svc.LoadRun(context.Background(), "run-1")
+	if err != nil {
+		t.Fatalf("读取运行失败：%v", err)
+	}
+	got := run.Steps[step.StepID]
+	if got.Executing == nil || got.Executing.Tool != "rustscan" || len(got.Executing.Argv) != 4 {
+		t.Fatalf("执行信息异常：%+v", got.Executing)
+	}
+	if len(got.Executing.OutputChunks) != maxOutputChunksPerStep {
+		t.Fatalf("预期输出分块被限制在 %d 条，实际 %d", maxOutputChunksPerStep, len(got.Executing.OutputChunks))
+	}
+	// 停止运行后输出分块静默忽略
+	if _, err := h.svc.TriggerKillSwitch(context.Background(), "run-1"); err != nil {
+		t.Fatalf("触发终止失败：%v", err)
+	}
+	if err := h.svc.AppendStepOutput(context.Background(), AppendOutputInput{RunID: "run-1", StepID: step.StepID, Seq: 999, Chunk: "停止后"}); err != nil {
+		t.Fatalf("停止后写入输出分块应静默忽略：%v", err)
+	}
+}
+
+// TestServiceBeginExecutionValidationTable 验证执行开始事件的校验表。
+func TestServiceBeginExecutionValidationTable(t *testing.T) {
+	h := newTestHarness(t, harnessOptions{})
+	mustCreateRun(t, h, validCreateInput())
+	step := mustPropose(t, h, validProposal("run-1"))
+	mustApprove(t, h, "run-1", step.StepID)
+	base := func() BeginExecutionInput {
+		return BeginExecutionInput{RunID: "run-1", StepID: step.StepID, Tool: "nmap", Capability: "port_scan_tcp", Target: "example.com", Argv: []string{"-sS"}}
+	}
+	cases := []struct {
+		name        string
+		mutate      func(input *BeginExecutionInput)
+		errContains string
+	}{
+		{name: "空运行标识", mutate: func(input *BeginExecutionInput) { input.RunID = " " }, errContains: "运行标识和步骤标识不能为空"},
+		{name: "空工具名", mutate: func(input *BeginExecutionInput) { input.Tool = "" }, errContains: "工具名长度必须在 1 到 64 个字符之间"},
+		{name: "参数过多", mutate: func(input *BeginExecutionInput) { input.Argv = make([]string, 33) }, errContains: "参数摘要不能超过 32 项"},
+		{name: "步骤不存在", mutate: func(input *BeginExecutionInput) { input.StepID = "step-404" }, errContains: "步骤不存在"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			input := base()
+			tc.mutate(&input)
+			err := h.svc.BeginExecution(context.Background(), input)
+			if err == nil || !strings.Contains(err.Error(), tc.errContains) {
+				t.Fatalf("预期错误包含 %q，实际 %v", tc.errContains, err)
+			}
+		})
+	}
+}
+
+// TestServiceKillSwitchPersistsAcrossRestart 验证全局 Kill switch 事件溯源持久化：
+// 用同一事件存储重建服务后，Kill switch 仍然生效（fail-closed）。
+func TestServiceKillSwitchPersistsAcrossRestart(t *testing.T) {
+	h := newTestHarness(t, harnessOptions{})
+	mustCreateRun(t, h, validCreateInput())
+	if h.svc.KillSwitchActive() {
+		t.Fatal("初始状态不应触发 Kill switch")
+	}
+	if _, err := h.svc.TriggerKillSwitch(context.Background(), ""); err != nil {
+		t.Fatalf("触发全局 Kill switch 失败：%v", err)
+	}
+	if !h.svc.KillSwitchActive() {
+		t.Fatal("触发后 Kill switch 应生效")
+	}
+	// 用同一事件存储重建服务（模拟服务重启）
+	rebuilt := NewService(ServiceOptions{
+		Store:                    h.store,
+		Bus:                      bus.New(),
+		Now:                      func() time.Time { return testBase.Add(2 * time.Hour) },
+		NewID:                    h.ids.Next,
+		DefaultMaxSteps:          30,
+		DefaultMaxStepsPerMinute: 5,
+	})
+	if !rebuilt.KillSwitchActive() {
+		t.Fatal("重启后全局 Kill switch 应保持生效（事件溯源持久化）")
+	}
+	// 重启后仍拒绝创建新运行
+	if _, err := rebuilt.CreateRun(context.Background(), validCreateInput()); err == nil || !strings.Contains(err.Error(), "Kill switch 已触发") {
+		t.Fatalf("重启后应拒绝创建新运行，实际 %v", err)
+	}
+}
+
+// TestServiceRejectOrphanApprovedSteps 验证崩溃重启恢复：已批准未完成的步骤被作废，
+// 已停止的运行不受影响。
+func TestServiceRejectOrphanApprovedSteps(t *testing.T) {
+	h := newTestHarness(t, harnessOptions{})
+	mustCreateRun(t, h, validCreateInput())
+	step := mustPropose(t, h, validProposal("run-1"))
+	if got := mustApprove(t, h, "run-1", step.StepID); got.Status != domain.StepStatusApproved {
+		t.Fatalf("步骤未获批准：%+v", got)
+	}
+	// 第二个运行已停止，其已批准步骤不应被恢复逻辑触碰
+	input2 := validCreateInput()
+	input2.EngagementID = "eng-002"
+	mustCreateRun(t, h, input2)
+	step2 := mustPropose(t, h, ProposeStepInput{RunID: "run-2", Agent: "planner", Action: domain.ActionHTTPBaseline, Target: "example.com", Rationale: "测试", ExpectedSignals: []string{"x"}})
+	mustApprove(t, h, "run-2", step2.StepID)
+	if _, err := h.svc.TriggerKillSwitch(context.Background(), "run-2"); err != nil {
+		t.Fatalf("停止第二个运行失败：%v", err)
+	}
+	// 模拟重启：新服务挂同一存储，执行恢复
+	rebuilt := NewService(ServiceOptions{
+		Store:                    h.store,
+		Bus:                      bus.New(),
+		Now:                      func() time.Time { return testBase.Add(2 * time.Hour) },
+		NewID:                    h.ids.Next,
+		DefaultMaxSteps:          30,
+		DefaultMaxStepsPerMinute: 5,
+	})
+	rejected, err := rebuilt.RejectOrphanApprovedSteps(context.Background())
+	if err != nil {
+		t.Fatalf("恢复失败：%v", err)
+	}
+	if rejected != 1 {
+		t.Fatalf("预期只作废 1 个孤儿步骤（活跃运行），实际 %d", rejected)
+	}
+	run, err := rebuilt.LoadRun(context.Background(), "run-1")
+	if err != nil {
+		t.Fatalf("读取运行失败：%v", err)
+	}
+	got := run.Steps[step.StepID]
+	if got.Status != domain.StepStatusRejected || got.ReasonCode != domain.ReasonEngineRestart {
+		t.Fatalf("孤儿步骤应被作废为 engine_restart，实际 %+v", got)
+	}
+	if !strings.Contains(got.ReasonZh, "服务重启") {
+		t.Fatalf("拒绝原因缺少中文说明：%s", got.ReasonZh)
+	}
+	// 已停止的运行不受影响
+	run2, err := rebuilt.LoadRun(context.Background(), "run-2")
+	if err != nil {
+		t.Fatalf("读取运行 2 失败：%v", err)
+	}
+	if run2.Steps[step2.StepID].Status != domain.StepStatusApproved {
+		t.Fatalf("已停止运行的步骤不应被恢复逻辑触碰：%+v", run2.Steps[step2.StepID])
+	}
+	// 重复执行恢复应幂等（无新孤儿）
+	if again, err := rebuilt.RejectOrphanApprovedSteps(context.Background()); err != nil || again != 0 {
+		t.Fatalf("重复恢复应返回 0，实际 %d %v", again, err)
+	}
+}
+
+// TestServiceRecordPlannerFailure 验证规划失败事件的写入与已停止运行的静默忽略。
+func TestServiceRecordPlannerFailure(t *testing.T) {
+	h := newTestHarness(t, harnessOptions{})
+	mustCreateRun(t, h, validCreateInput())
+	err := h.svc.RecordPlannerFailure(context.Background(), RecordPlannerFailureInput{RunID: "run-1", ErrorZh: "规划器调用模型失败：connection refused"})
+	if err != nil {
+		t.Fatalf("写入规划失败事件失败：%v", err)
+	}
+	run, err := h.svc.LoadRun(context.Background(), "run-1")
+	if err != nil {
+		t.Fatalf("读取运行失败：%v", err)
+	}
+	if len(run.PlannerFails) != 1 || run.PlannerFails[0].ErrorZh != "规划器调用模型失败：connection refused" {
+		t.Fatalf("规划失败记录异常：%+v", run.PlannerFails)
+	}
+	// 已停止的运行静默忽略
+	if _, err := h.svc.TriggerKillSwitch(context.Background(), "run-1"); err != nil {
+		t.Fatalf("终止运行失败：%v", err)
+	}
+	if err := h.svc.RecordPlannerFailure(context.Background(), RecordPlannerFailureInput{RunID: "run-1", ErrorZh: "再次失败"}); err != nil {
+		t.Fatalf("已停止运行应静默忽略：%v", err)
 	}
 }

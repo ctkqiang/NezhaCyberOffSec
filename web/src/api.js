@@ -58,6 +58,12 @@ export const api = {
   getRun(runId) {
     return request(`/api/v1/runs/${encodeURIComponent(runId)}`)
   },
+  restartRun(runId, body) {
+    return request(`/api/v1/runs/${encodeURIComponent(runId)}/restart`, {
+      method: 'POST',
+      body: JSON.stringify(body || {})
+    })
+  },
   listSteps(runId) {
     return request(`/api/v1/runs/${encodeURIComponent(runId)}/steps`)
   },

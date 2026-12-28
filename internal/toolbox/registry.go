@@ -35,6 +35,14 @@ const (
 	CapWPScan           = "wp_scan"            // WordPress 安全扫描
 	CapSQLiDetect       = "sqli_detect"        // SQL 注入检测
 	CapXSSScan          = "xss_scan"           // XSS 检测
+	CapSSRFDetect       = "ssrf_detect"        // SSRF 检测
+	CapIDORDetect       = "idor_detect"        // IDOR / BOLA 越权检测
+	CapLFIDetect        = "lfi_detect"         // 本地文件包含检测
+	CapSSTIDetect       = "ssti_detect"        // 服务端模板注入检测
+	CapCORSDetect       = "cors_detect"        // CORS 配置缺陷检测
+	CapRedirectDetect   = "redirect_detect"    // 开放重定向检测
+	CapCRLFDetect       = "crlf_detect"        // CRLF 注入检测
+	CapXXEDetect        = "xxe_detect"         // XML 外部实体检测
 	CapCameraProbe      = "camera_probe"       // ONVIF/RTSP 摄像头评估（pwncamera）
 	CapVectorDBAudit    = "vector_db_audit"    // 向量数据库攻击面评估（vecmap）
 	CapPortCVECorrelate = "port_cve_correlate" // 端口扫描 + 服务版本 + CVE 关联（qiankunquan）
@@ -196,7 +204,15 @@ func DefaultRegistry() *Registry {
 		"nuclei": {
 			Name: "nuclei", Binaries: []string{"nuclei"}, ProbeArgs: []string{"-version"},
 			ArgTemplates: map[string][]string{
-				CapCVEScan: {"-u", "{target}", "-severity", "low,medium,high,critical", "-silent", "-no-color"},
+				CapCVEScan:        {"-u", "{target}", "-severity", "low,medium,high,critical", "-silent", "-no-color"},
+				CapSSRFDetect:     {"-u", "{target}", "-tags", "ssrf", "-silent", "-no-color"},
+				CapIDORDetect:     {"-u", "{target}", "-tags", "idor", "-silent", "-no-color"},
+				CapLFIDetect:      {"-u", "{target}", "-tags", "lfi", "-silent", "-no-color"},
+				CapSSTIDetect:     {"-u", "{target}", "-tags", "ssti", "-silent", "-no-color"},
+				CapCORSDetect:     {"-u", "{target}", "-tags", "cors", "-silent", "-no-color"},
+				CapRedirectDetect: {"-u", "{target}", "-tags", "redirect", "-silent", "-no-color"},
+				CapCRLFDetect:     {"-u", "{target}", "-tags", "crlf", "-silent", "-no-color"},
+				CapXXEDetect:      {"-u", "{target}", "-tags", "xxe", "-silent", "-no-color"},
 			},
 			Recipes: []Recipe{{Method: MethodGo, Package: "github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest"}},
 		},
@@ -372,6 +388,14 @@ func DefaultRegistry() *Registry {
 		CapTLSScan:          {Name: CapTLSScan, Class: ClassBaseline, Candidates: []string{"tlsx", "nmap"}},
 		CapWAFDetect:        {Name: CapWAFDetect, Class: ClassBaseline, Candidates: []string{"wafw00f"}},
 		CapCVEScan:          {Name: CapCVEScan, Class: ClassDetect, Candidates: []string{"nuclei"}},
+		CapSSRFDetect:       {Name: CapSSRFDetect, Class: ClassDetect, Candidates: []string{"nuclei"}},
+		CapIDORDetect:       {Name: CapIDORDetect, Class: ClassDetect, Candidates: []string{"nuclei"}},
+		CapLFIDetect:        {Name: CapLFIDetect, Class: ClassDetect, Candidates: []string{"nuclei"}},
+		CapSSTIDetect:       {Name: CapSSTIDetect, Class: ClassDetect, Candidates: []string{"nuclei"}},
+		CapCORSDetect:       {Name: CapCORSDetect, Class: ClassDetect, Candidates: []string{"nuclei"}},
+		CapRedirectDetect:   {Name: CapRedirectDetect, Class: ClassDetect, Candidates: []string{"nuclei"}},
+		CapCRLFDetect:       {Name: CapCRLFDetect, Class: ClassDetect, Candidates: []string{"nuclei"}},
+		CapXXEDetect:        {Name: CapXXEDetect, Class: ClassDetect, Candidates: []string{"nuclei"}},
 		CapVulnScriptScan:   {Name: CapVulnScriptScan, Class: ClassDetect, Candidates: []string{"nmap"}},
 		CapNiktoScan:        {Name: CapNiktoScan, Class: ClassDetect, Candidates: []string{"nikto"}},
 		CapWPScan:           {Name: CapWPScan, Class: ClassDetect, Candidates: []string{"wpscan"}},

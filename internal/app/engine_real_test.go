@@ -99,7 +99,10 @@ func TestRealModeInventoriesToolbox(t *testing.T) {
 		// 未停止前不应有清理事件
 		_ = run.Toolbox.Cleaned
 	}
-	// 规划器收到的可用动作目录应包含能力
+	// 规划器收到的可用动作目录应包含能力（等待规划 worker 完成，避免竞态）
+	waitFor(t, 5*time.Second, "规划器被调用", func() bool {
+		return len(h.planner.Calls()) > 0
+	})
 	calls := h.planner.Calls()
 	if len(calls) == 0 {
 		t.Fatal("规划器未被调用")
@@ -248,6 +251,13 @@ func TestRealModeProvisionAndCleanup(t *testing.T) {
 	run, _ := h.svc.LoadRun(t.Context(), "run-1")
 	if run.Toolbox == nil || len(run.Toolbox.Provisions) != 1 || run.Toolbox.Provisions[0].Tool != "echohead" {
 		t.Fatalf("安装台账异常：%+v", run.Toolbox)
+	}
+	executed := run.Steps[step.StepID]
+	if executed.Executing == nil || executed.Executing.Tool != "echohead" || len(executed.Executing.Argv) == 0 {
+		t.Fatalf("步骤执行开始事件异常：%+v", executed.Executing)
+	}
+	if len(executed.Executing.OutputChunks) == 0 {
+		t.Fatalf("步骤输出分块事件缺失：%+v", executed.Executing)
 	}
 	prefix := filepath.Join(runsDir, "run-1", "toolbin")
 	if _, err := os.Stat(filepath.Join(prefix, "echohead")); err != nil {

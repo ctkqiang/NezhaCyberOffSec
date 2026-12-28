@@ -1,7 +1,36 @@
 export const ACTION_LABELS = {
   http_baseline: 'HTTP 基线探测',
   dns_baseline: 'DNS 基线解析',
-  tls_baseline: 'TLS 基线握手'
+  tls_baseline: 'TLS 基线握手',
+  port_scan_tcp: 'TCP 端口扫描',
+  service_version: '服务与版本探测',
+  web_probe: 'Web 存活与指纹',
+  tech_fingerprint: '技术栈指纹识别',
+  web_crawl: '页面爬行',
+  url_gather: '历史 URL 收集',
+  dir_brute: '目录枚举',
+  param_discover: '参数发现',
+  subdomain_enum: '子域名枚举',
+  tls_scan: 'TLS 配置检查',
+  waf_detect: 'WAF 识别',
+  cve_scan: 'CVE 模板扫描',
+  vuln_script_scan: 'NSE 漏洞脚本扫描',
+  nikto_scan: 'Nikto 扫描',
+  wp_scan: 'WordPress 扫描',
+  sqli_detect: 'SQL 注入检测',
+  xss_scan: 'XSS 检测',
+  ssrf_detect: 'SSRF 检测',
+  idor_detect: 'IDOR / BOLA 越权检测',
+  lfi_detect: 'LFI 文件包含检测',
+  ssti_detect: 'SSTI 模板注入检测',
+  cors_detect: 'CORS 配置检测',
+  redirect_detect: '开放重定向检测',
+  crlf_detect: 'CRLF 注入检测',
+  xxe_detect: 'XXE 检测',
+  camera_probe: '摄像头安全评估',
+  vector_db_audit: '向量库攻击面审计',
+  port_cve_correlate: '端口 + CVE 关联',
+  cred_brute: '凭据爆破'
 }
 
 export const STOP_REASON_LABELS = {
@@ -19,7 +48,8 @@ export const REASON_LABELS = {
   outside_time_window: '当前时间不在授权时间窗内',
   quota_exhausted: '步骤总额度已耗尽',
   rate_limited: '触发每分钟速率限制',
-  run_stopped: '运行已停止'
+  run_stopped: '运行已停止',
+  confirmation_required: '利用类步骤需要人工确认（未启用自动确认）'
 }
 
 export const EVENT_LABELS = {
@@ -27,11 +57,19 @@ export const EVENT_LABELS = {
   'step.proposed': '步骤提案已生成',
   'step.approved': '策略闸门已批准',
   'step.rejected': '策略闸门已拒绝',
-  'step.completed': '安全桩回执已记录',
+  'step.executing': '工具开始执行',
+  'step.output': '执行输出',
+  'step.completed': '执行回执已记录',
   'telemetry.imported': '遥测警报已导入',
   'telemetry.correlated': '遥测关联已完成',
   'run.stopped': '运行已终止',
-  'engagement.scope_verified': '授权范围已验证'
+  'engagement.scope_verified': '授权范围已验证',
+  'toolbox.inventoried': '工具环境盘点',
+  'toolbox.provisioning': '工具自动安装',
+  'toolbox.provisioned': '工具自动安装',
+  'toolbox.cleaned': '工具前缀已清理',
+  'planner.failed': '规划子代理调用失败',
+  'system.kill_switch_engaged': '全局 Kill switch 已触发'
 }
 
 export function actionLabel(action) {
@@ -206,4 +244,197 @@ export function normalizeRun(run) {
     normalized.allowlist = []
   }
   return normalized
+}
+
+// ===== 扫描结果解析：从工具输出中提取「发现了什么」 =====
+
+export const RESULT_KIND_META = {
+  ok: { label: '发现', tone: 'jade' },
+  warn: { label: '风险', tone: 'vermilion' },
+  info: { label: '结论', tone: 'sky' }
+}
+
+// summarizeStepOutput 把工具输出解析为 0-2 条人类可读的结论。
+export function summarizeStepOutput(action, text) {
+  if (!text) {
+    return []
+  }
+  switch (action) {
+    case 'port_scan_tcp': {
+      const ports = []
+      let match
+      const re = /Open\s+([\d.]+):(\d+)/g
+      while ((match = re.exec(text))) {
+        if (!ports.includes(match[2])) {
+          ports.push(match[2])
+        }
+      }
+      const reNmap = /(\d+)\/tcp\s+open/g
+      while ((match = reNmap.exec(text))) {
+        if (!ports.includes(match[1])) {
+          ports.push(match[1])
+        }
+      }
+      if (ports.length === 0) {
+        return [{ kind: 'info', text: '未发现开放端口' }]
+      }
+      const sorted = ports.map(Number).sort((a, b) => a - b)
+      const shown = sorted.slice(0, 12).join(', ')
+      return [{ kind: 'ok', text: `发现 ${sorted.length} 个开放端口：${shown}${sorted.length > 12 ? ' …' : ''}` }]
+    }
+    case 'cve_scan':
+    case 'ssrf_detect':
+    case 'idor_detect':
+    case 'lfi_detect':
+    case 'ssti_detect':
+    case 'cors_detect':
+    case 'redirect_detect':
+    case 'crlf_detect':
+    case 'xxe_detect': {
+      const counts = { critical: 0, high: 0, medium: 0, low: 0, info: 0 }
+      const re = /\[(critical|high|medium|low|info)\]/g
+      let match
+      while ((match = re.exec(text))) {
+        counts[match[1]] = (counts[match[1]] || 0) + 1
+      }
+      const total = counts.critical + counts.high + counts.medium + counts.low + counts.info
+      if (total === 0) {
+        return [{ kind: 'info', text: '未检出相关漏洞模板命中' }]
+      }
+      const parts = []
+      if (counts.critical) parts.push(`critical ${counts.critical}`)
+      if (counts.high) parts.push(`high ${counts.high}`)
+      if (counts.medium) parts.push(`medium ${counts.medium}`)
+      if (counts.low) parts.push(`low ${counts.low}`)
+      const kind = counts.critical + counts.high > 0 ? 'warn' : 'ok'
+      return [{ kind, text: `检出 ${total} 条模板命中（${parts.join('、')}）` }]
+    }
+    case 'sqli_detect': {
+      const vulnerable = /(is vulnerable|注入|injectable|appears to be)/i.test(text) && !/(not injectable|not appear|no parameter)/i.test(text)
+      if (vulnerable) {
+        return [{ kind: 'warn', text: '疑似存在 SQL 注入点' }]
+      }
+      if (/(not injectable|not appear|no parameter)/i.test(text)) {
+        return [{ kind: 'info', text: '未发现可注入参数' }]
+      }
+      return []
+    }
+    case 'xss_scan': {
+      const hits = (text.match(/\[POC\]/g) || []).length
+      if (hits > 0) {
+        return [{ kind: 'warn', text: `发现 ${hits} 处疑似 XSS` }]
+      }
+      if (/no reflected|no xss/i.test(text)) {
+        return [{ kind: 'info', text: '未发现反射型 XSS' }]
+      }
+      return []
+    }
+    case 'dir_brute': {
+      const lines = text.split('\n').filter((line) => /\b(200|201|204|301|302|307|401|403)\b/.test(line))
+      if (lines.length > 0) {
+        return [{ kind: 'ok', text: `发现 ${lines.length} 个路径（200/301/401/403 等）` }]
+      }
+      return [{ kind: 'info', text: '未发现常见目录与文件' }]
+    }
+    case 'subdomain_enum': {
+      const domains = text.split('\n').map((line) => line.trim()).filter((line) => /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(line) && !line.includes(' '))
+      if (domains.length > 0) {
+        return [{ kind: 'ok', text: `枚举到 ${domains.length} 个子域名` }]
+      }
+      return [{ kind: 'info', text: '未枚举到子域名' }]
+    }
+    case 'web_probe': {
+      const statuses = []
+      const re = /\[(\d{3})\]/g
+      let match
+      while ((match = re.exec(text))) {
+        if (!statuses.includes(match[1])) {
+          statuses.push(match[1])
+        }
+      }
+      if (statuses.length > 0) {
+        return [{ kind: 'ok', text: `HTTP 状态码：${statuses.join(', ')}` }]
+      }
+      return []
+    }
+    case 'tech_fingerprint': {
+      const line = text.split('\n').map((item) => item.trim()).filter(Boolean).find((item) => !item.startsWith('http'))
+      if (line && line.length > 4) {
+        return [{ kind: 'ok', text: `技术栈：${line.slice(0, 80)}` }]
+      }
+      return []
+    }
+    case 'waf_detect': {
+      if (/is behind/i.test(text) || (/WAF/i.test(text) && !/no WAF/i.test(text))) {
+        return [{ kind: 'warn', text: '检测到 Web 应用防火墙' }]
+      }
+      if (/no WAF/i.test(text)) {
+        return [{ kind: 'info', text: '未检测到 WAF' }]
+      }
+      return []
+    }
+    case 'tls_scan':
+    case 'tls_baseline': {
+      if (/expired|not valid/i.test(text)) {
+        return [{ kind: 'warn', text: 'TLS 证书异常（已过期或无效）' }]
+      }
+      return []
+    }
+    default:
+      return []
+  }
+}
+
+// firstOutputLine 兜底：无解析规则时取输出首行摘要。
+export function firstOutputLine(text) {
+  if (!text) {
+    return ''
+  }
+  const line = text.split('\n').map((item) => item.trim()).filter(Boolean)[0] || ''
+  return line.length > 100 ? `${line.slice(0, 100)}…` : line
+}
+
+// ===== 扫描发现聚合：把时间线事件还原为「发现了什么」清单 =====
+
+// collectScanFindings 从时间线事件聚合真实扫描发现（风险在前，仅统计执行成功的步骤）。
+export function collectScanFindings(timelineEvents) {
+  const steps = {}
+  const order = []
+  for (const event of timelineEvents) {
+    const payload = event.payload || {}
+    if (event.type === 'step.proposed' && !steps[payload.step_id]) {
+      steps[payload.step_id] = { action: payload.action, target: payload.target, chunks: [], tool: '', status: '', completed_at: '' }
+      order.push(payload.step_id)
+    } else if (event.type === 'step.executing' && steps[payload.step_id]) {
+      steps[payload.step_id].tool = payload.tool
+    } else if (event.type === 'step.output' && steps[payload.step_id]) {
+      steps[payload.step_id].chunks.push({ seq: payload.seq || 0, chunk: payload.chunk || '' })
+    } else if (event.type === 'step.completed' && steps[payload.step_id]) {
+      steps[payload.step_id].status = payload.receipt ? payload.receipt.status : ''
+      steps[payload.step_id].completed_at = payload.completed_at
+    }
+  }
+  const findings = []
+  for (const stepId of order) {
+    const step = steps[stepId]
+    if (step.status !== 'ok') {
+      continue
+    }
+    const chunks = [...step.chunks].sort((a, b) => a.seq - b.seq)
+    const text = chunks.map((item) => item.chunk).join('')
+    for (const line of summarizeStepOutput(step.action, text)) {
+      findings.push({
+        step_id: stepId,
+        target: step.target,
+        action: step.action,
+        tool: step.tool,
+        kind: line.kind,
+        text: line.text,
+        at: step.completed_at
+      })
+    }
+  }
+  const rank = { warn: 0, ok: 1, info: 2 }
+  findings.sort((a, b) => (rank[a.kind] ?? 9) - (rank[b.kind] ?? 9))
+  return findings
 }

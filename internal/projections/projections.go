@@ -140,6 +140,48 @@ func occurredAt(ev eventstore.Event) (time.Time, error) {
 			return time.Time{}, fmt.Errorf("解析事件 %s 载荷失败：%w", ev.Type, err)
 		}
 		return payload.CompletedAt.UTC(), nil
+	case domain.EventStepExecuting:
+		var payload domain.StepExecuting
+		if err := json.Unmarshal(ev.Payload, &payload); err != nil {
+			return time.Time{}, fmt.Errorf("解析事件 %s 载荷失败：%w", ev.Type, err)
+		}
+		return payload.StartedAt.UTC(), nil
+	case domain.EventStepOutput:
+		var payload domain.StepOutput
+		if err := json.Unmarshal(ev.Payload, &payload); err != nil {
+			return time.Time{}, fmt.Errorf("解析事件 %s 载荷失败：%w", ev.Type, err)
+		}
+		return payload.At.UTC(), nil
+	case domain.EventToolboxInventoried:
+		var payload domain.ToolboxInventoried
+		if err := json.Unmarshal(ev.Payload, &payload); err != nil {
+			return time.Time{}, fmt.Errorf("解析事件 %s 载荷失败：%w", ev.Type, err)
+		}
+		return payload.CheckedAt.UTC(), nil
+	case domain.EventToolboxProvisioning:
+		var payload domain.ToolboxProvisioning
+		if err := json.Unmarshal(ev.Payload, &payload); err != nil {
+			return time.Time{}, fmt.Errorf("解析事件 %s 载荷失败：%w", ev.Type, err)
+		}
+		return payload.StartedAt.UTC(), nil
+	case domain.EventToolboxProvisioned:
+		var payload domain.ToolboxProvisioned
+		if err := json.Unmarshal(ev.Payload, &payload); err != nil {
+			return time.Time{}, fmt.Errorf("解析事件 %s 载荷失败：%w", ev.Type, err)
+		}
+		return payload.ProvisionedAt.UTC(), nil
+	case domain.EventToolboxCleaned:
+		var payload domain.ToolboxCleaned
+		if err := json.Unmarshal(ev.Payload, &payload); err != nil {
+			return time.Time{}, fmt.Errorf("解析事件 %s 载荷失败：%w", ev.Type, err)
+		}
+		return payload.RemovedAt.UTC(), nil
+	case domain.EventPlannerFailed:
+		var payload domain.PlannerFailed
+		if err := json.Unmarshal(ev.Payload, &payload); err != nil {
+			return time.Time{}, fmt.Errorf("解析事件 %s 载荷失败：%w", ev.Type, err)
+		}
+		return payload.At.UTC(), nil
 	case domain.EventTelemetryImported:
 		var payload domain.TelemetryImported
 		if err := json.Unmarshal(ev.Payload, &payload); err != nil {
@@ -183,6 +225,11 @@ func (r *Registry) Apply(ev eventstore.Event) error {
 		r.seen[ev.ID] = struct{}{}
 		return nil
 	}
+	if strings.HasPrefix(ev.StreamID, domain.StreamSystemPrefix) {
+		// 系统流（全局 Kill switch 等）不进入运行投影
+		r.seen[ev.ID] = struct{}{}
+		return nil
+	}
 	runID, ok := runIDFromStream(ev.StreamID)
 	if !ok {
 		return fmt.Errorf("投影接收到非法的运行事件流：%s", ev.StreamID)
@@ -193,6 +240,12 @@ func (r *Registry) Apply(ev eventstore.Event) error {
 	}
 	switch ev.Type {
 	case domain.EventRunCreated, domain.EventStepApproved, domain.EventStepRejected, domain.EventStepCompleted, domain.EventRunStopped:
+	case domain.EventStepExecuting, domain.EventStepOutput:
+		// 执行开始与输出分块：仅进入时间线，供控制台实时展示
+	case domain.EventToolboxInventoried, domain.EventToolboxProvisioning, domain.EventToolboxProvisioned, domain.EventToolboxCleaned:
+		// 工具链台账事件：仅进入时间线
+	case domain.EventPlannerFailed:
+		// 规划失败事件：仅进入时间线
 	case domain.EventStepProposed:
 		var payload domain.StepProposed
 		if err := json.Unmarshal(ev.Payload, &payload); err != nil {

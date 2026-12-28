@@ -24,16 +24,18 @@ const error = ref('')
 const submitting = ref(false)
 const engagementInput = ref(null)
 
-function toIso(date) {
-  return date.toISOString().replace(/\.\d{3}Z$/, 'Z')
+// datetime-local 输入值（本地时间），提交时转换为 UTC RFC3339
+function toLocalInput(date) {
+  const pad = (n) => String(n).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`
 }
 
 function resetForm() {
   const now = new Date()
   form.engagement_id = ''
   form.targets = ''
-  form.window_start = toIso(now)
-  form.window_end = toIso(new Date(now.getTime() + 2 * 3600 * 1000))
+  form.window_start = toLocalInput(now)
+  form.window_end = toLocalInput(new Date(now.getTime() + 2 * 3600 * 1000))
   form.ownership_verified = false
   form.max_steps = ''
   form.max_steps_per_minute = ''
@@ -43,8 +45,24 @@ function resetForm() {
 
 function applyPreset(hours) {
   const now = new Date()
-  form.window_start = toIso(now)
-  form.window_end = toIso(new Date(now.getTime() + hours * 3600 * 1000))
+  form.window_start = toLocalInput(now)
+  form.window_end = toLocalInput(new Date(now.getTime() + hours * 3600 * 1000))
+}
+
+// 时间窗解析：把 datetime-local 输入转换为 UTC RFC3339，校验顺序
+function resolveWindow() {
+  if (!form.window_start.trim() || !form.window_end.trim()) {
+    throw new Error('请选择授权时间窗的开始与结束时间。')
+  }
+  const start = new Date(form.window_start.trim())
+  const end = new Date(form.window_end.trim())
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
+    throw new Error('授权时间窗格式无效，请重新选择。')
+  }
+  if (end.getTime() <= start.getTime()) {
+    throw new Error('授权时间窗结束时间必须晚于开始时间。')
+  }
+  return { start: start.toISOString().replace(/\.\d{3}Z$/, 'Z'), end: end.toISOString().replace(/\.\d{3}Z$/, 'Z') }
 }
 
 function parseAllowlist() {
@@ -84,8 +102,14 @@ async function submit() {
     error.value = '请至少填写一个授权目标（域名、*.子域通配符或 CIDR）。'
     return
   }
-  if (!form.window_start.trim() || !form.window_end.trim()) {
-    error.value = '请填写授权时间窗的开始与结束时间。'
+  let windowStart = ''
+  let windowEnd = ''
+  try {
+    const window = resolveWindow()
+    windowStart = window.start
+    windowEnd = window.end
+  } catch (windowError) {
+    error.value = windowError.message
     return
   }
   let maxSteps = 0
@@ -102,8 +126,8 @@ async function submit() {
     const data = await api.createRun({
       engagement_id: engagementId,
       allowlist,
-      window_start: form.window_start.trim(),
-      window_end: form.window_end.trim(),
+      window_start: windowStart,
+      window_end: windowEnd,
       ownership_verified: true,
       max_steps: maxSteps,
       max_steps_per_minute: maxPerMinute
@@ -155,7 +179,7 @@ onBeforeUnmount(() => {
           <div>
             <div class="modal__kicker">授权运行</div>
             <h2 id="new-run-title" class="modal__title">新建授权运行</h2>
-            <p class="modal__sub">限定目标、时间窗与步骤额度。规划子代理将只在本运行授权范围内提出基线验证提案。</p>
+            <p class="modal__sub">限定目标、时间窗与步骤额度。规划子代理将只在本运行授权范围内提出检测提案。</p>
           </div>
           <button class="icon-btn" type="button" aria-label="关闭新建授权运行对话框" :disabled="submitting" @click="emit('close')">
             <Icon name="close" :size="18" />
@@ -197,36 +221,33 @@ onBeforeUnmount(() => {
               </div>
               <div class="form-row--2">
                 <div class="field">
-                  <label class="field__label" for="window-start">授权时间窗开始</label>
+                  <label class="field__label" for="window-start">授权时间窗开始（本地时间）</label>
                   <input
                     id="window-start"
                     v-model="form.window_start"
                     class="input input--mono"
-                    type="text"
-                    autocomplete="off"
-                    placeholder="2026-12-26T10:00:00Z"
+                    type="datetime-local"
                     :disabled="submitting"
                   />
                 </div>
                 <div class="field">
-                  <label class="field__label" for="window-end">授权时间窗结束</label>
+                  <label class="field__label" for="window-end">授权时间窗结束（本地时间）</label>
                   <input
                     id="window-end"
                     v-model="form.window_end"
                     class="input input--mono"
-                    type="text"
-                    autocomplete="off"
-                    placeholder="2026-12-26T12:00:00Z"
+                    type="datetime-local"
                     :disabled="submitting"
                   />
                 </div>
               </div>
               <div class="quick-row">
                 <span class="small muted">从当前时间起快捷设置：</span>
+                <button class="quick-chip" type="button" :disabled="submitting" @click="applyPreset(1)">1 小时</button>
                 <button class="quick-chip" type="button" :disabled="submitting" @click="applyPreset(2)">2 小时</button>
                 <button class="quick-chip" type="button" :disabled="submitting" @click="applyPreset(8)">8 小时</button>
                 <button class="quick-chip" type="button" :disabled="submitting" @click="applyPreset(24)">24 小时</button>
-                <span class="small muted">时间均为 UTC，RFC3339 格式，左闭右开区间 [开始, 结束)。</span>
+                <span class="small muted">本地时间选择，提交时自动转换为 UTC；窗口为左闭右开区间。</span>
               </div>
               <div class="form-row--2">
                 <div class="field">
@@ -274,7 +295,7 @@ onBeforeUnmount(() => {
             </div>
           </div>
           <footer class="modal__foot">
-            <span class="modal__foot-note">创建后规划子代理会自动生成 1 至 3 条基线提案。</span>
+            <span class="modal__foot-note">创建后规划子代理会自动生成 1 至 3 条检测提案。</span>
             <button class="btn btn--ghost" type="button" :disabled="submitting" @click="emit('close')">取消</button>
             <button class="btn btn--primary" type="submit" :disabled="submitting">
               <span v-if="submitting" class="spinner"></span>

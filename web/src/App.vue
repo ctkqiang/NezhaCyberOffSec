@@ -136,12 +136,12 @@ function toastIcon(tone) {
         </RouterLink>
         <RouterLink class="nav__item" to="/findings">
           <span class="nav__icon"><Icon name="target" :size="18" /></span>
-          <span class="nav__label">检测缺口</span>
+          <span class="nav__label">发现</span>
           <span v-if="gapCount" class="nav__count">{{ gapCount }}</span>
         </RouterLink>
         <RouterLink class="nav__item" to="/coverage">
           <span class="nav__icon"><Icon name="coverage" :size="18" /></span>
-          <span class="nav__label">遥测覆盖</span>
+          <span class="nav__label">覆盖统计</span>
         </RouterLink>
         <div class="nav__section-title" style="margin-top: 20px">安全控制</div>
         <RouterLink class="nav__item nav__item--danger" to="/control">
@@ -167,7 +167,7 @@ function toastIcon(tone) {
           <span class="sidebar__foot-strong mono">{{ store.status ? store.status.version : '—' }}</span>
         </div>
         <div class="sidebar__seal">
-          仅限授权、限时安全验证。执行器为安全桩，不发起真实网络请求；策略闸门失效关闭。
+          仅限授权、限时安全验证。检测类工具按授权范围执行，利用类动作默认拒绝；全程留痕，失效关闭。
         </div>
       </div>
     </aside>

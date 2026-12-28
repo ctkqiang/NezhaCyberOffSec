@@ -48,6 +48,7 @@ func NewRouter(client pb.EngineClient) (*gin.Engine, error) {
 		api.GET("/runs", server.handleListRuns)
 		api.POST("/runs", server.handleCreateRun)
 		api.GET("/runs/:id", server.handleGetRun)
+		api.POST("/runs/:id/restart", server.handleRestartRun)
 		api.GET("/runs/:id/steps", server.handleListSteps)
 		api.POST("/runs/:id/steps/:step_id/approve", server.handleApproveStep)
 		api.POST("/runs/:id/plan", server.handlePlanRun)
@@ -216,6 +217,54 @@ func (s *Server) handleGetRun(c *gin.Context) {
 		return
 	}
 	respondOK(c, "运行详情获取成功", gin.H{"run": resp.GetRun()})
+}
+
+// handleRestartRun 按原授权范围重新运行一个已停止的运行；可选覆盖时间窗。
+func (s *Server) handleRestartRun(c *gin.Context) {
+	runID := c.Param("id")
+	existing, err := s.client.GetRun(c.Request.Context(), &pb.GetRunRequest{RunId: runID})
+	if err != nil {
+		respondGRPCError(c, err)
+		return
+	}
+	source := existing.GetRun()
+	if source == nil {
+		c.JSON(http.StatusNotFound, errorResponse{OK: false, Code: "not_found", Message: "运行不存在"})
+		return
+	}
+	if source.GetStatus() != "stopped" {
+		c.JSON(http.StatusConflict, errorResponse{OK: false, Code: "run_not_stopped", Message: "运行仍在进行：只有已终止的运行才能重新运行"})
+		return
+	}
+	windowStart := source.GetWindowStart()
+	windowEnd := source.GetWindowEnd()
+	if c.Request.ContentLength > 0 {
+		var body createRunBody
+		if err := c.ShouldBindJSON(&body); err != nil {
+			c.JSON(http.StatusBadRequest, errorResponse{OK: false, Code: "invalid_request", Message: "请求体不是合法的 JSON"})
+			return
+		}
+		if body.WindowStart != "" {
+			windowStart = body.WindowStart
+		}
+		if body.WindowEnd != "" {
+			windowEnd = body.WindowEnd
+		}
+	}
+	resp, err := s.client.CreateRun(c.Request.Context(), &pb.CreateRunRequest{
+		EngagementId:      source.GetEngagementId(),
+		Allowlist:         source.GetAllowlist(),
+		WindowStart:       windowStart,
+		WindowEnd:         windowEnd,
+		OwnershipVerified: source.GetOwnershipVerified(),
+		MaxSteps:          source.GetMaxSteps(),
+		MaxStepsPerMinute: source.GetMaxStepsPerMinute(),
+	})
+	if err != nil {
+		respondGRPCError(c, err)
+		return
+	}
+	respondOK(c, "已按原授权范围创建新运行", gin.H{"run": resp.GetRun(), "source_run_id": runID})
 }
 
 func (s *Server) handleListSteps(c *gin.Context) {

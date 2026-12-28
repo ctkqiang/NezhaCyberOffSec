@@ -43,6 +43,24 @@ type Step struct {
 	CompletedAt     time.Time
 	Receipt         *Receipt
 	Correlation     *Correlation
+	Executing       *StepExecution
+}
+
+// StepExecution 是步骤真实执行的开始信息与实时输出分块。
+type StepExecution struct {
+	Tool         string
+	Capability   string
+	Target       string
+	Argv         []string
+	StartedAt    time.Time
+	OutputChunks []StepOutputChunk
+}
+
+// StepOutputChunk 是执行输出的一条分块。
+type StepOutputChunk struct {
+	Seq   int
+	Chunk string
+	At    time.Time
 }
 
 type Run struct {
@@ -59,6 +77,7 @@ type Run struct {
 	StopReason   string
 	StoppedAt    time.Time
 	Toolbox      *RunToolbox
+	PlannerFails []PlannerFailed
 }
 
 // RunToolbox 是一次运行的工具环境快照与安装/清理台账。
@@ -68,6 +87,7 @@ type RunToolbox struct {
 	Available     []string
 	Provisionable []string
 	CheckedAt     time.Time
+	Provisioning  []ToolboxProvisioning
 	Provisions    []ToolboxProvisioned
 	Cleaned       bool
 	CleanedAt     time.Time
@@ -165,6 +185,42 @@ func (r *Run) Apply(ev eventstore.Event) error {
 		if payload.ProposalID != "" {
 			step.ProposalID = payload.ProposalID
 		}
+	case EventStepExecuting:
+		payload, err := unmarshalPayload[StepExecuting](ev)
+		if err != nil {
+			return err
+		}
+		step, ok := r.Steps[payload.StepID]
+		if !ok {
+			return fmt.Errorf("步骤不存在：%s", payload.StepID)
+		}
+		if step.Executing != nil {
+			return fmt.Errorf("步骤重复开始执行：%s", payload.StepID)
+		}
+		step.Executing = &StepExecution{
+			Tool:       payload.Tool,
+			Capability: payload.Capability,
+			Target:     payload.Target,
+			Argv:       append([]string(nil), payload.Argv...),
+			StartedAt:  toUTC(payload.StartedAt),
+		}
+	case EventStepOutput:
+		payload, err := unmarshalPayload[StepOutput](ev)
+		if err != nil {
+			return err
+		}
+		step, ok := r.Steps[payload.StepID]
+		if !ok {
+			return fmt.Errorf("步骤不存在：%s", payload.StepID)
+		}
+		if step.Executing == nil {
+			return fmt.Errorf("步骤尚未开始执行：%s", payload.StepID)
+		}
+		step.Executing.OutputChunks = append(step.Executing.OutputChunks, StepOutputChunk{
+			Seq:   payload.Seq,
+			Chunk: payload.Chunk,
+			At:    toUTC(payload.At),
+		})
 	case EventStepCompleted:
 		payload, err := unmarshalPayload[StepCompleted](ev)
 		if err != nil {
@@ -237,6 +293,21 @@ func (r *Run) Apply(ev eventstore.Event) error {
 			Provisionable: append([]string(nil), payload.Provisionable...),
 			CheckedAt:     toUTC(payload.CheckedAt),
 		}
+	case EventToolboxProvisioning:
+		payload, err := unmarshalPayload[ToolboxProvisioning](ev)
+		if err != nil {
+			return err
+		}
+		if r.Toolbox == nil {
+			r.Toolbox = &RunToolbox{}
+		}
+		r.Toolbox.Provisioning = append(r.Toolbox.Provisioning, ToolboxProvisioning{
+			RunID:     payload.RunID,
+			Tool:      payload.Tool,
+			Method:    payload.Method,
+			Pkg:       payload.Pkg,
+			StartedAt: toUTC(payload.StartedAt),
+		})
 	case EventToolboxProvisioned:
 		payload, err := unmarshalPayload[ToolboxProvisioned](ev)
 		if err != nil {
@@ -264,6 +335,16 @@ func (r *Run) Apply(ev eventstore.Event) error {
 		}
 		r.Toolbox.Cleaned = true
 		r.Toolbox.CleanedAt = toUTC(payload.RemovedAt)
+	case EventPlannerFailed:
+		payload, err := unmarshalPayload[PlannerFailed](ev)
+		if err != nil {
+			return err
+		}
+		r.PlannerFails = append(r.PlannerFails, PlannerFailed{
+			RunID:   payload.RunID,
+			ErrorZh: payload.ErrorZh,
+			At:      toUTC(payload.At),
+		})
 	default:
 		return fmt.Errorf("未知事件类型：%s", ev.Type)
 	}

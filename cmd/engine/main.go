@@ -60,6 +60,8 @@ func main() {
 		err = cmdSteps(args)
 	case "create-run":
 		err = cmdCreateRun(args)
+	case "restart":
+		err = cmdRestart(args)
 	case "approve":
 		err = cmdApprove(args)
 	case "plan":
@@ -95,6 +97,7 @@ func printUsage() {
   engine run <运行 ID> [--grpc 地址]
   engine steps <运行 ID> [--grpc 地址]
   engine create-run --engagement <编号> --targets <目标列表> --window-start <RFC3339> --window-end <RFC3339> [--ownership-verified] [--max-steps N] [--max-per-minute N]
+  engine restart --run <运行 ID> [--window-start <RFC3339>] [--window-end <RFC3339>]
   engine approve <运行 ID> <步骤 ID>
   engine plan <运行 ID>
   engine telemetry --run <运行 ID> --alert <警报 ID> [--step <步骤 ID>] --observed-at <RFC3339 或 now> --source <来源> --rule <规则> [--message <描述>]
@@ -109,6 +112,7 @@ func printUsage() {
   run          查看单个授权运行摘要。
   steps        查看运行下的步骤、闸门判定与关联结果。
   create-run   创建授权运行，--targets 使用逗号分隔的域名、*.子域通配符或 CIDR。
+  restart      按原授权范围重新运行已停止的运行，可用 --window-start/--window-end 覆盖原时间窗。
   approve      对指定步骤触发策略闸门审批。
   plan         立即触发规划子代理生成提案。
   telemetry    导入外部遥测警报。
@@ -697,6 +701,65 @@ func cmdCreateRun(args []string) error {
 	fmt.Printf("运行 ID：%s\n", resp.GetRun().GetRunId())
 	fmt.Printf("授权编号：%s\n", resp.GetRun().GetEngagementId())
 	fmt.Printf("步骤额度：总上限 %d，每分钟上限 %d\n", resp.GetRun().GetMaxSteps(), resp.GetRun().GetMaxStepsPerMinute())
+	return nil
+}
+
+// cmdRestart 按原授权范围重新运行一个已停止的运行，可选覆盖时间窗。
+func cmdRestart(args []string) error {
+	fs := flag.NewFlagSet("restart", flag.ContinueOnError)
+	grpcAddr := fs.String("grpc", defaultGRPCAddr(), "核心引擎 gRPC 地址")
+	runID := fs.String("run", "", "要重新运行的已停止运行 ID")
+	windowStart := fs.String("window-start", "", "覆盖原时间窗开始（RFC3339 UTC），留空沿用原值")
+	windowEnd := fs.String("window-end", "", "覆盖原时间窗结束（RFC3339 UTC），留空沿用原值")
+	if err := parseArgs(fs, args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*runID) == "" {
+		return errors.New("缺少 --run 参数")
+	}
+	client, conn, err := connect(*grpcAddr)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	existing, err := client.GetRun(ctx, &pb.GetRunRequest{RunId: strings.TrimSpace(*runID)})
+	if err != nil {
+		return describeRPCError(err)
+	}
+	source := existing.GetRun()
+	if source == nil {
+		return errors.New("运行不存在")
+	}
+	if source.GetStatus() != "stopped" {
+		return errors.New("运行仍在进行：只有已终止的运行才能重新运行")
+	}
+	newStart := source.GetWindowStart()
+	newEnd := source.GetWindowEnd()
+	if strings.TrimSpace(*windowStart) != "" {
+		newStart = strings.TrimSpace(*windowStart)
+	}
+	if strings.TrimSpace(*windowEnd) != "" {
+		newEnd = strings.TrimSpace(*windowEnd)
+	}
+	resp, err := client.CreateRun(ctx, &pb.CreateRunRequest{
+		EngagementId:      source.GetEngagementId(),
+		Allowlist:         source.GetAllowlist(),
+		WindowStart:       newStart,
+		WindowEnd:         newEnd,
+		OwnershipVerified: source.GetOwnershipVerified(),
+		MaxSteps:          source.GetMaxSteps(),
+		MaxStepsPerMinute: source.GetMaxStepsPerMinute(),
+	})
+	if err != nil {
+		return describeRPCError(err)
+	}
+	fmt.Println("已按原授权范围创建新运行（重新运行）")
+	fmt.Printf("原运行 ID：%s\n", source.GetRunId())
+	fmt.Printf("新运行 ID：%s\n", resp.GetRun().GetRunId())
+	fmt.Printf("授权编号：%s\n", resp.GetRun().GetEngagementId())
+	fmt.Printf("授权时间窗：%s 至 %s\n", resp.GetRun().GetWindowStart(), resp.GetRun().GetWindowEnd())
 	return nil
 }
 

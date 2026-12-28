@@ -92,6 +92,9 @@ type Engine struct {
 	provisionersMu sync.Mutex
 	provisioners   map[string]*toolbox.Provisioner
 	toolPrefixBase string
+
+	continueMu      sync.Mutex
+	continuePending map[string]bool
 }
 
 func NewEngine(opts EngineOptions) *Engine {
@@ -148,6 +151,8 @@ func NewEngine(opts EngineOptions) *Engine {
 
 		provisioners:   make(map[string]*toolbox.Provisioner),
 		toolPrefixBase: opts.ToolPrefixBase,
+
+		continuePending: make(map[string]bool),
 	}
 	if mode == ExecModeReal {
 		commandExecutor := runners.NewCommandExecutor(registry, nil, inventory, opts.Secret, opts.ArtifactDir)
@@ -157,6 +162,38 @@ func NewEngine(opts EngineOptions) *Engine {
 		commandExecutor.AllowProvision = opts.AutoProvision
 		commandExecutor.IsRoot = isRoot
 		commandExecutor.Now = now
+		commandExecutor.OnStart = func(info runners.StartInfo) {
+			if err := e.svc.BeginExecution(context.Background(), BeginExecutionInput{
+				RunID:      info.RunID,
+				StepID:     info.StepID,
+				Tool:       info.Tool,
+				Capability: info.Capability,
+				Target:     info.Target,
+				Argv:       info.Argv,
+			}); err != nil {
+				e.logger.Warn("写入步骤执行开始事件失败", "run_id", info.RunID, "step_id", info.StepID, "error", err)
+			}
+		}
+		commandExecutor.OnOutput = func(runID, stepID string, seq int, chunk []byte) {
+			if err := e.svc.AppendStepOutput(context.Background(), AppendOutputInput{
+				RunID:  runID,
+				StepID: stepID,
+				Seq:    seq,
+				Chunk:  string(chunk),
+			}); err != nil {
+				e.logger.Warn("写入步骤输出分块事件失败", "run_id", runID, "step_id", stepID, "error", err)
+			}
+		}
+		commandExecutor.OnProvision = func(runID, tool, method, pkg string) {
+			if err := e.svc.BeginProvisioning(context.Background(), BeginProvisioningInput{
+				RunID:  runID,
+				Tool:   tool,
+				Method: method,
+				Pkg:    pkg,
+			}); err != nil {
+				e.logger.Warn("写入工具安装开始事件失败", "run_id", runID, "tool", tool, "error", err)
+			}
+		}
 		e.executor = commandExecutor
 	} else if e.executor == nil {
 		e.executor = runners.NewStubExecutor(opts.Secret, now)
@@ -196,6 +233,13 @@ func (e *Engine) Start(ctx context.Context) error {
 		return errors.New("引擎已启动")
 	}
 	e.mu.Unlock()
+	// 崩溃/重启恢复必须先于历史重放：把残留的「已批准未完成」步骤作废（fail-closed，
+	// 避免僵尸步骤），随后重放时这些拒绝事件自然进入投影与时间线。
+	if orphaned, err := e.svc.RejectOrphanApprovedSteps(ctx); err != nil {
+		e.logger.Warn("启动恢复：作废孤儿步骤失败", "error", err)
+	} else if orphaned > 0 {
+		e.logger.Warn("启动恢复：已作废未完成的执行", "count", orphaned)
+	}
 	allEvents, err := e.svc.Store().LoadAll(ctx)
 	if err != nil {
 		return fmt.Errorf("加载事件历史失败：%w", err)
@@ -278,6 +322,9 @@ func (e *Engine) handleEvent(ev eventstore.Event) {
 		switch payload.ReasonCode {
 		case domain.ReasonKillSwitch, domain.ReasonQuotaExhausted, domain.ReasonRunStopped:
 			return
+		case domain.ReasonOutsideTimeWindow:
+			// 时间窗过期后任何新提案都会被同样拒绝，停止无意义的复测风暴
+			return
 		}
 		e.schedulePlan(runID, payload.StepID)
 	case domain.EventStepCompleted:
@@ -288,8 +335,16 @@ func (e *Engine) handleEvent(ev eventstore.Event) {
 		}
 		e.correlate(runID, payload.StepID)
 		if payload.Receipt.Status != "ok" {
+			// 失败：先走自适应复测链；复测不可行（深度/次数上限）时再续测下一轮。
+			// 单次错误绝不意味着停止。
 			e.schedulePlan(runID, payload.StepID)
+			if run, loadErr := e.svc.LoadRun(context.Background(), runID); loadErr == nil && !canRetest(run, payload.StepID) {
+				e.maybeContinueRun(runID)
+			}
+			return
 		}
+		// 成功：本批次若无在途步骤，规划下一轮测试（渗透测试持续推进）。
+		e.maybeContinueRun(runID)
 	case domain.EventTelemetryImported:
 		var payload domain.TelemetryImported
 		if err := decodePayload(ev.Payload, &payload); err != nil {
@@ -352,6 +407,60 @@ func (e *Engine) availableActions() []string {
 		return e.registry.CapabilityNames()
 	}
 	return planner.DefaultActions
+}
+
+// continueDebounce 是续测规划的防抖窗口：同批次的多条完成事件在窗口内合并为一次续测。
+const continueDebounce = 400 * time.Millisecond
+
+// maybeContinueRun 在一批步骤全部结束后规划下一轮测试（只要运行未停止、额度未耗尽、
+// 且没有在途步骤）。步骤失败只影响当前步骤与复测链，绝不终止整个渗透测试。
+// 使用防抖合并同批次的多条完成事件，避免一次批次触发多次冗余规划。
+func (e *Engine) maybeContinueRun(runID string) {
+	if e.planner == nil {
+		return
+	}
+	run, err := e.svc.LoadRun(context.Background(), runID)
+	if err != nil || run.Stopped {
+		return
+	}
+	for _, stepID := range run.StepOrder {
+		step := run.Steps[stepID]
+		if step != nil && (step.Status == domain.StepStatusApproved || step.Status == domain.StepStatusProposed) {
+			return // 还有在途步骤，等最后一步完成后再继续
+		}
+	}
+	if run.Scope.MaxSteps > 0 && run.ApprovedCount() >= run.Scope.MaxSteps {
+		return // 额度耗尽由闸门处理（继续提案会触发 quota_exhausted 终止）
+	}
+	e.continueMu.Lock()
+	if e.continuePending[runID] {
+		e.continueMu.Unlock()
+		return
+	}
+	e.continuePending[runID] = true
+	e.continueMu.Unlock()
+	e.spawnWorker(func() {
+		time.Sleep(continueDebounce)
+		// 醒来后复查：期间可能又有新步骤进入在途状态，此时放弃本次续测
+		run, loadErr := e.svc.LoadRun(context.Background(), runID)
+		idle := loadErr == nil && !run.Stopped
+		if idle {
+			for _, stepID := range run.StepOrder {
+				step := run.Steps[stepID]
+				if step != nil && (step.Status == domain.StepStatusApproved || step.Status == domain.StepStatusProposed) {
+					idle = false
+					break
+				}
+			}
+		}
+		e.continueMu.Lock()
+		delete(e.continuePending, runID)
+		e.continueMu.Unlock()
+		if idle {
+			e.logger.Info("批次结束，调度下一轮测试规划", "run_id", runID)
+			e.schedulePlan(runID, "")
+		}
+	})
 }
 
 func decodePayload(raw []byte, target any) error {
@@ -504,6 +613,11 @@ func (e *Engine) planRun(runID, hintStepID string) {
 	lock := e.planLock(runID)
 	lock.Lock()
 	defer lock.Unlock()
+	defer func() {
+		e.continueMu.Lock()
+		delete(e.continuePending, runID)
+		e.continueMu.Unlock()
+	}()
 	runCtx := e.svc.RunContext(runID)
 	if runCtx.Err() != nil {
 		return
@@ -538,6 +652,9 @@ func (e *Engine) planRun(runID, hintStepID string) {
 	if err != nil {
 		if runCtx.Err() == nil {
 			e.logger.Warn("规划子代理执行失败", "run_id", runID, "error", err)
+			if recordErr := e.svc.RecordPlannerFailure(context.Background(), RecordPlannerFailureInput{RunID: runID, ErrorZh: err.Error()}); recordErr != nil {
+				e.logger.Warn("写入规划失败事件失败", "run_id", runID, "error", recordErr)
+			}
 		}
 		return
 	}
@@ -623,6 +740,10 @@ func (e *Engine) executeStep(runID, stepID string) {
 			return
 		}
 		e.logger.Warn("执行器执行失败", "run_id", runID, "step_id", stepID, "error", err)
+		// 硬错误也必须入账并触发复测，绝不让步骤永远停在「已批准」
+		if rejectErr := e.svc.RejectApprovedStep(context.Background(), runID, stepID, domain.ReasonExecutorError, "执行器错误："+err.Error()); rejectErr != nil {
+			e.logger.Warn("执行器错误拒绝步骤失败", "run_id", runID, "step_id", stepID, "error", rejectErr)
+		}
 		return
 	}
 	if runCtx.Err() != nil {

@@ -8,13 +8,18 @@ const (
 	EventStepProposed            = "step.proposed"
 	EventStepApproved            = "step.approved"
 	EventStepRejected            = "step.rejected"
+	EventStepExecuting           = "step.executing"
+	EventStepOutput              = "step.output"
 	EventStepCompleted           = "step.completed"
 	EventTelemetryImported       = "telemetry.imported"
 	EventTelemetryCorrelated     = "telemetry.correlated"
 	EventRunStopped              = "run.stopped"
 	EventToolboxInventoried      = "toolbox.inventoried"
+	EventToolboxProvisioning     = "toolbox.provisioning"
 	EventToolboxProvisioned      = "toolbox.provisioned"
 	EventToolboxCleaned          = "toolbox.cleaned"
+	EventPlannerFailed           = "planner.failed"
+	EventSystemKillSwitch        = "system.kill_switch_engaged"
 )
 
 const (
@@ -37,15 +42,17 @@ const (
 )
 
 const (
-	ReasonKillSwitch          = "kill_switch"
-	ReasonOwnershipUnverified = "ownership_unverified"
-	ReasonTargetNotAllowed    = "target_not_allowed"
-	ReasonInvalidTarget       = "invalid_target"
-	ReasonOutsideTimeWindow   = "outside_time_window"
-	ReasonQuotaExhausted      = "quota_exhausted"
-	ReasonRateLimited         = "rate_limited"
-	ReasonRunStopped          = "run_stopped"
+	ReasonKillSwitch           = "kill_switch"
+	ReasonOwnershipUnverified  = "ownership_unverified"
+	ReasonTargetNotAllowed     = "target_not_allowed"
+	ReasonInvalidTarget        = "invalid_target"
+	ReasonOutsideTimeWindow    = "outside_time_window"
+	ReasonQuotaExhausted       = "quota_exhausted"
+	ReasonRateLimited          = "rate_limited"
+	ReasonRunStopped           = "run_stopped"
 	ReasonConfirmationRequired = "confirmation_required"
+	ReasonEngineRestart        = "engine_restart"
+	ReasonExecutorError        = "executor_error"
 )
 
 const (
@@ -58,6 +65,7 @@ const (
 const (
 	StreamEngagementPrefix = "engagement:"
 	StreamRunPrefix        = "run:"
+	StreamSystemPrefix     = "system:"
 )
 
 type Window struct {
@@ -130,20 +138,40 @@ type StepRejected struct {
 	RejectedAt time.Time `json:"rejected_at"`
 }
 
+// StepExecuting 记录步骤开始真实执行（工具、参数摘要与开始时间）。
+type StepExecuting struct {
+	RunID      string    `json:"run_id"`
+	StepID     string    `json:"step_id"`
+	Tool       string    `json:"tool"`
+	Capability string    `json:"capability"`
+	Target     string    `json:"target"`
+	Argv       []string  `json:"argv"`
+	StartedAt  time.Time `json:"started_at"`
+}
+
+// StepOutput 记录执行过程中的输出分块（节流后写入，供控制台实时展示）。
+type StepOutput struct {
+	RunID  string    `json:"run_id"`
+	StepID string    `json:"step_id"`
+	Seq    int       `json:"seq"`
+	Chunk  string    `json:"chunk"`
+	At     time.Time `json:"at"`
+}
+
 type Receipt struct {
 	Status    string `json:"status"`
 	ElapsedMS int64  `json:"elapsed_ms"`
 	Simulated bool   `json:"simulated"`
 	// 以下字段仅真实执行器写入（Simulated=false）。
-	Tool             string `json:"tool,omitempty"`              // 实际执行的工具规范名
-	Capability       string `json:"capability,omitempty"`        // 步骤能力
-	ExitCode         int    `json:"exit_code,omitempty"`         // 工具退出码（未启动为 -1）
-	ArtifactPath     string `json:"artifact_path,omitempty"`     // 输出落盘路径
-	OutputHash       string `json:"output_hash,omitempty"`       // 输出 SHA-256（十六进制）
-	OutputBytes      int64  `json:"output_bytes,omitempty"`      // 输出字节数
-	Provisioned      bool   `json:"provisioned,omitempty"`       // 本次执行前是否自动安装了工具
-	ProvisionMethod  string `json:"provision_method,omitempty"`  // 自动安装方法（go/pip/brew/github_release）
-	ErrorZh          string `json:"error_zh,omitempty"`          // 失败原因（中文）
+	Tool            string `json:"tool,omitempty"`             // 实际执行的工具规范名
+	Capability      string `json:"capability,omitempty"`       // 步骤能力
+	ExitCode        int    `json:"exit_code"`                  // 工具退出码（未启动为 -1）
+	ArtifactPath    string `json:"artifact_path,omitempty"`    // 输出落盘路径
+	OutputHash      string `json:"output_hash,omitempty"`      // 输出 SHA-256（十六进制）
+	OutputBytes     int64  `json:"output_bytes,omitempty"`     // 输出字节数
+	Provisioned     bool   `json:"provisioned,omitempty"`      // 本次执行前是否自动安装了工具
+	ProvisionMethod string `json:"provision_method,omitempty"` // 自动安装方法（go/pip/brew/github_release）
+	ErrorZh         string `json:"error_zh,omitempty"`         // 失败原因（中文）
 }
 
 type StepCompleted struct {
@@ -195,6 +223,15 @@ type ToolboxInventoried struct {
 	CheckedAt     time.Time     `json:"checked_at"`
 }
 
+// ToolboxProvisioning 记录一次自动安装的开始（供控制台展示安装进度）。
+type ToolboxProvisioning struct {
+	RunID     string    `json:"run_id"`
+	Tool      string    `json:"tool"`
+	Method    string    `json:"method"`
+	Pkg       string    `json:"pkg,omitempty"`
+	StartedAt time.Time `json:"started_at"`
+}
+
 // ToolboxProvisioned 记录一次自动安装。
 type ToolboxProvisioned struct {
 	RunID         string    `json:"run_id"`
@@ -211,4 +248,16 @@ type ToolboxCleaned struct {
 	RunID     string    `json:"run_id"`
 	Prefix    string    `json:"prefix"`
 	RemovedAt time.Time `json:"removed_at"`
+}
+
+// PlannerFailed 记录一次规划子代理调用失败（供控制台展示与审计）。
+type PlannerFailed struct {
+	RunID   string    `json:"run_id"`
+	ErrorZh string    `json:"error_zh"`
+	At      time.Time `json:"at"`
+}
+
+// SystemKillSwitch 记录全局 Kill switch 的触发（写入专用系统流，重启后仍生效）。
+type SystemKillSwitch struct {
+	EngagedAt time.Time `json:"engaged_at"`
 }

@@ -3,12 +3,14 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import {
   actionLabel,
   classificationMeta,
+  firstOutputLine,
   formatUTC,
   parseGateSummary,
   reasonLabel,
   shortId,
   stepStatusMeta,
-  stopReasonLabel
+  stopReasonLabel,
+  summarizeStepOutput
 } from '../format'
 import Icon from './Icon.vue'
 import StatusBadge from './StatusBadge.vue'
@@ -17,7 +19,11 @@ const props = defineProps({
   step: { type: Object, default: null },
   run: { type: Object, default: null },
   steps: { type: Array, default: () => [] },
-  approving: { type: Boolean, default: false }
+  approving: { type: Boolean, default: false },
+  // 从 step.completed 事件还原的完整真实回执（真实执行模式）
+  receiptDetail: { type: Object, default: null },
+  // 步骤执行输出（step.output 分块拼接）
+  outputText: { type: String, default: '' }
 })
 
 const emit = defineEmits(['close', 'approve', 'select-step'])
@@ -28,6 +34,19 @@ const open = computed(() => Boolean(props.step))
 const statusMeta = computed(() => stepStatusMeta(props.step ? props.step.status : ''))
 const classMeta = computed(() => classificationMeta(props.step ? props.step.classification : ''))
 const gate = computed(() => parseGateSummary(props.step ? props.step.gate_summary_json : ''))
+
+// 输出结论摘要（与步骤卡片一致的解析规则）
+const outputSummary = computed(() => {
+  const action = props.step ? props.step.action : ''
+  let lines = summarizeStepOutput(action, props.outputText || '')
+  if (lines.length === 0) {
+    const first = firstOutputLine(props.outputText || '')
+    if (first) {
+      lines = [{ kind: 'info', text: first }]
+    }
+  }
+  return lines
+})
 const revisesStep = computed(() => {
   if (!props.step || !props.step.revises_step_id) {
     return null
@@ -231,26 +250,46 @@ onBeforeUnmount(() => {
           </section>
 
           <section class="drawer__section">
-            <div class="drawer__section-title">安全桩回执</div>
+            <div class="drawer__section-title">{{ receiptDetail && !receiptDetail.simulated ? '真实执行回执' : '安全桩回执' }}</div>
             <div class="drawer__card">
               <template v-if="step.status === 'completed'">
                 <div class="kv">
                   <div class="kv__k">回执状态</div>
                   <div class="kv__v">{{ receiptStatusLabel(step.receipt_status) }}</div>
-                  <div class="kv__k">模拟耗时</div>
+                  <div class="kv__k">耗时</div>
                   <div class="kv__v mono">{{ step.receipt_elapsed_ms }} ms</div>
-                  <div class="kv__k">安全桩标记</div>
-                  <div class="kv__v">
-                    <StatusBadge
-                      :label="step.receipt_simulated ? '是 · 未发起真实网络请求' : '否'"
-                      :tone="step.receipt_simulated ? 'done' : 'danger'"
-                    />
-                  </div>
+                  <template v-if="receiptDetail && !receiptDetail.simulated">
+                    <div class="kv__k">执行工具</div>
+                    <div class="kv__v mono">{{ receiptDetail.tool || '—' }}</div>
+                    <div class="kv__k">能力</div>
+                    <div class="kv__v mono">{{ receiptDetail.capability || '—' }}</div>
+                    <div class="kv__k">退出码</div>
+                    <div class="kv__v mono">{{ receiptDetail.exit_code }}</div>
+                    <div class="kv__k">输出哈希</div>
+                    <div class="kv__v mono">{{ receiptDetail.output_hash || '—' }}</div>
+                    <div class="kv__k">产物路径</div>
+                    <div class="kv__v mono" style="word-break: break-all">{{ receiptDetail.artifact_path || '—' }}</div>
+                    <div class="kv__k">自动安装</div>
+                    <div class="kv__v">{{ receiptDetail.provisioned ? `是（${receiptDetail.provision_method || '—'}）` : '否' }}</div>
+                    <div v-if="receiptDetail.error_zh" class="kv__k">失败原因</div>
+                    <div v-if="receiptDetail.error_zh" class="kv__v">{{ receiptDetail.error_zh }}</div>
+                  </template>
+                  <template v-else>
+                    <div class="kv__k">安全桩标记</div>
+                    <div class="kv__v">
+                      <StatusBadge
+                        :label="step.receipt_simulated ? '是 · 未发起真实网络请求' : '否'"
+                        :tone="step.receipt_simulated ? 'done' : 'danger'"
+                      />
+                    </div>
+                  </template>
                   <div class="kv__k">完成时间</div>
                   <div class="kv__v">{{ formatUTC(step.completed_at) }}</div>
                 </div>
                 <div class="small muted mt-3" style="line-height: 1.65">
-                  第一版执行器为安全桩：不发起任何真实网络请求，只返回确定性安全回执；请求头携带运行 ID、步骤 ID、时间戳与 HMAC-SHA256 签名，密钥仅来自环境变量。
+                  {{ receiptDetail && !receiptDetail.simulated
+                    ? '真实执行模式：工具由注册表参数模板驱动（不经 shell），输出完整落盘并记录 SHA-256 哈希，供审计复现。'
+                    : '安全桩模式：不发起任何真实网络请求，只返回确定性安全回执；请求头携带运行 ID、步骤 ID、时间戳与 HMAC-SHA256 签名，密钥仅来自环境变量。' }}
                 </div>
               </template>
               <template v-else-if="step.status === 'rejected'">
@@ -260,10 +299,21 @@ onBeforeUnmount(() => {
               </template>
               <template v-else>
                 <div class="small muted" style="line-height: 1.65">
-                  {{ step.status === 'approved' ? '步骤已批准，等待安全桩执行器写入回执。' : '步骤尚未批准执行，暂无回执。' }}
+                  {{ step.status === 'approved' ? '步骤已批准，等待执行器写入回执。' : '步骤尚未批准执行，暂无回执。' }}
                 </div>
               </template>
             </div>
+          </section>
+
+          <section v-if="outputText" class="drawer__section">
+            <div class="drawer__section-title">执行输出</div>
+            <div v-if="outputSummary.length" class="drawer-summary">
+              <div v-for="(line, index) in outputSummary" :key="index" class="drawer-summary__line" :class="`drawer-summary__line--${line.kind}`">
+                <span class="drawer-summary__tag">{{ line.kind === 'warn' ? '风险' : line.kind === 'ok' ? '发现' : '结论' }}</span>
+                {{ line.text }}
+              </div>
+            </div>
+            <div class="drawer-console mono">{{ outputText }}</div>
           </section>
 
           <section class="drawer__section">

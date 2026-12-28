@@ -1133,3 +1133,75 @@ func TestHTTPEventStream(t *testing.T) {
 	}
 	cancel()
 }
+
+// TestHTTPRestartRun 验证重新运行端点：按原授权范围创建新运行、窗口覆盖、进行中拒绝。
+func TestHTTPRestartRun(t *testing.T) {
+	h := newHTTPHarness(t, nil)
+	run := createRunViaAPI(t, h, "eng-restart-001")
+	runID := run.RunID
+	if runID == "" {
+		t.Fatal("创建运行失败")
+	}
+	// 进行中的运行拒绝重新运行
+	status, env := callAPI(t, h, http.MethodPost, "/api/v1/runs/"+runID+"/restart", map[string]any{})
+	if status != http.StatusConflict {
+		t.Fatalf("预期进行中运行返回 409，实际 %d：%+v", status, env)
+	}
+	if env.Code != "run_not_stopped" {
+		t.Fatalf("预期错误码 run_not_stopped，实际 %s", env.Code)
+	}
+	// 终止后重新运行：沿用原时间窗
+	status, env = callAPI(t, h, http.MethodPost, "/api/v1/kill-switch", map[string]any{"run_id": runID, "confirmed": true})
+	if status != http.StatusOK {
+		t.Fatalf("触发终止失败：%d", status)
+	}
+	waitHTTP(t, 5*time.Second, "运行已停止", func() bool {
+		status, env = callAPI(t, h, http.MethodGet, "/api/v1/runs/"+runID, nil)
+		if status != http.StatusOK {
+			return false
+		}
+		view := decodeData[struct {
+			Run runView `json:"run"`
+		}](t, env)
+		return view.Run.Status == "stopped"
+	})
+	status, env = callAPI(t, h, http.MethodPost, "/api/v1/runs/"+runID+"/restart", map[string]any{})
+	if status != http.StatusOK || !env.OK {
+		t.Fatalf("重新运行失败：%d %+v", status, env)
+	}
+	data := decodeData[struct {
+		Run         runView `json:"run"`
+		SourceRunID string  `json:"source_run_id"`
+	}](t, env)
+	if data.SourceRunID != runID {
+		t.Fatalf("预期 source_run_id=%s，实际 %s", runID, data.SourceRunID)
+	}
+	if data.Run.RunID == "" || data.Run.RunID == runID {
+		t.Fatalf("预期生成新运行 ID，实际 %+v", data.Run)
+	}
+	if data.Run.EngagementID != "eng-restart-001" || data.Run.MaxSteps != 10 {
+		t.Fatalf("新运行未沿用原授权参数：%+v", data.Run)
+	}
+	if data.Run.Allowlist == nil || len(data.Run.Allowlist) != 3 {
+		t.Fatalf("新运行允许列表未沿用：%+v", data.Run.Allowlist)
+	}
+	// 覆盖时间窗
+	status, env = callAPI(t, h, http.MethodPost, "/api/v1/runs/"+runID+"/restart", map[string]any{
+		"window_start": "2026-09-01T09:00:00Z",
+		"window_end":   "2026-09-01T12:00:00Z",
+	})
+	if status != http.StatusOK {
+		t.Fatalf("覆盖时间窗重新运行失败：%d", status)
+	}
+	data2 := decodeData[struct {
+		Run runView `json:"run"`
+	}](t, env)
+	if data2.Run.WindowStart != "2026-09-01T09:00:00Z" {
+		t.Fatalf("时间窗覆盖失败：%+v", data2.Run)
+	}
+	// 不存在的运行返回 404
+	status, env = callAPI(t, h, http.MethodPost, "/api/v1/runs/missing/restart", map[string]any{})
+	if status != http.StatusNotFound {
+		t.Fatalf("预期缺失运行返回 404，实际 %d：%+v", status, env)
+	}
+}

@@ -18,7 +18,7 @@ const systemPrompt = `你是哪吒网络安全红队的规划子代理。你的�
 2. 每个提案只能包含 action、target、rationale、expected_signals 四个字段，禁止额外字段。
 3. 禁止脚本、命令、原始请求体、请求头、攻击载荷或任何漏洞利用内容；步骤本身只做检测，不利用。
 4. target 只能是运行摘要授权范围中的域名或 IP 字面量，不得包含协议、路径、端口或通配符。
-5. 首次规划提出 1 至 3 条提案；若摘要包含 retest（修订提示），只提出 1 条修订提案，且 action 必须与失败步骤不同。
+5. 首次规划提出 1 至 3 条提案，且应优先覆盖互补的攻击面（端口扫描、Web 指纹、CVE 检测、目录枚举等），避免只提单一类型；若摘要包含 retest（修订提示），只提出 1 条修订提案，且 action 必须与失败步骤不同。
 6. 只输出 JSON 对象，不要输出解释文字或 Markdown。`
 
 // ActionCatalog 是动作名到中文说明的目录（规划提示词引用）。
@@ -43,6 +43,14 @@ var ActionCatalog = map[string]string{
 	toolbox.CapWPScan:           "WordPress 安全扫描（检测）",
 	toolbox.CapSQLiDetect:       "SQL 注入检测（检测模式）",
 	toolbox.CapXSSScan:          "XSS 检测",
+	toolbox.CapSSRFDetect:       "SSRF（服务端请求伪造）检测",
+	toolbox.CapIDORDetect:       "IDOR / BOLA 越权检测",
+	toolbox.CapLFIDetect:        "本地文件包含（LFI）检测",
+	toolbox.CapSSTIDetect:       "服务端模板注入（SSTI）检测",
+	toolbox.CapCORSDetect:       "CORS 配置缺陷检测",
+	toolbox.CapRedirectDetect:   "开放重定向检测",
+	toolbox.CapCRLFDetect:       "CRLF 注入检测",
+	toolbox.CapXXEDetect:        "XXE（XML 外部实体）检测",
 	toolbox.CapCameraProbe:      "ONVIF/RTSP 摄像头评估",
 	toolbox.CapVectorDBAudit:    "向量数据库攻击面评估",
 	toolbox.CapPortCVECorrelate: "端口扫描 + 服务版本 + CVE 关联",

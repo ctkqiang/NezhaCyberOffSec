@@ -72,7 +72,7 @@ func NewService(opts ServiceOptions) *Service {
 		allowed[domain.ActionTLSBaseline] = true
 	}
 	rootCtx, rootCancel := context.WithCancel(context.Background())
-	return &Service{
+	svc := &Service{
 		store:                    opts.Store,
 		bus:                      opts.Bus,
 		now:                      now,
@@ -86,6 +86,14 @@ func NewService(opts ServiceOptions) *Service {
 		runContexts:              make(map[string]context.Context),
 		runCancels:               make(map[string]context.CancelFunc),
 	}
+	// 恢复持久化的全局 Kill switch（事件溯源，重启后仍生效）
+	if opts.Store != nil {
+		if events, err := opts.Store.Load(context.Background(), domain.StreamSystemPrefix+"kill_switch"); err == nil && len(events) > 0 {
+			svc.globalKilled = true
+			svc.rootCancel()
+		}
+	}
+	return svc
 }
 
 func (s *Service) Store() eventstore.Store {
@@ -943,6 +951,54 @@ func (s *Service) InventoriedToolbox(ctx context.Context, input InventoriedToolb
 	return nil
 }
 
+// BeginProvisioningInput 是自动安装开始事件的输入。
+type BeginProvisioningInput struct {
+	RunID  string
+	Tool   string
+	Method string
+	Pkg    string
+}
+
+// BeginProvisioning 写入工具自动安装开始事件（供控制台展示安装进度）。
+func (s *Service) BeginProvisioning(ctx context.Context, input BeginProvisioningInput) error {
+	if strings.TrimSpace(input.RunID) == "" || strings.TrimSpace(input.Tool) == "" {
+		return invalidf("运行标识与工具名不能为空")
+	}
+	if utf8.RuneCountInString(input.Method) > 32 {
+		return invalidf("安装方法字段长度超出限制")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	run, events, err := s.loadRunLocked(ctx, input.RunID)
+	if err != nil {
+		return err
+	}
+	if run.Stopped {
+		return fmt.Errorf("%w：%s", ErrRunStopped, input.RunID)
+	}
+	payload := domain.ToolboxProvisioning{
+		RunID:     input.RunID,
+		Tool:      input.Tool,
+		Method:    input.Method,
+		Pkg:       input.Pkg,
+		StartedAt: s.nowUTC(),
+	}
+	ev, err := makeEvent(domain.EventToolboxProvisioning, payload)
+	if err != nil {
+		return err
+	}
+	saved, err := s.appendLocked(ctx, runStream(input.RunID), int64(len(events)), ev)
+	if err != nil {
+		return err
+	}
+	for _, stored := range saved {
+		if err := run.Apply(stored); err != nil {
+			return fmt.Errorf("应用工具安装开始事件失败：%w", err)
+		}
+	}
+	return nil
+}
+
 // ProvisionedToolboxInput 是自动安装事件的输入。
 type ProvisionedToolboxInput struct {
 	RunID  string
@@ -1036,6 +1092,256 @@ func (s *Service) CleanedToolbox(ctx context.Context, input CleanedToolboxInput)
 	return nil
 }
 
+// maxOutputChunksPerStep 限制单步骤写入的输出分块数量，防止事件流无限膨胀。
+const maxOutputChunksPerStep = 200
+
+// maxOutputChunkRunes 限制单个输出分块的字符数。
+const maxOutputChunkRunes = 4096
+
+// BeginExecutionInput 是步骤开始执行事件的输入。
+type BeginExecutionInput struct {
+	RunID      string
+	StepID     string
+	Tool       string
+	Capability string
+	Target     string
+	Argv       []string
+}
+
+// BeginExecution 写入步骤开始真实执行的事件（供控制台实时展示当前动作）。
+func (s *Service) BeginExecution(ctx context.Context, input BeginExecutionInput) error {
+	if strings.TrimSpace(input.RunID) == "" || strings.TrimSpace(input.StepID) == "" {
+		return invalidf("运行标识和步骤标识不能为空")
+	}
+	if strings.TrimSpace(input.Tool) == "" || utf8.RuneCountInString(input.Tool) > 64 {
+		return invalidf("工具名长度必须在 1 到 64 个字符之间")
+	}
+	if strings.TrimSpace(input.Capability) == "" || utf8.RuneCountInString(input.Capability) > 64 {
+		return invalidf("能力名长度必须在 1 到 64 个字符之间")
+	}
+	if len(input.Argv) > 32 {
+		return invalidf("参数摘要不能超过 32 项")
+	}
+	for _, item := range input.Argv {
+		if utf8.RuneCountInString(item) > 200 {
+			return invalidf("参数摘要单项长度不能超过 200 个字符")
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	run, events, err := s.loadRunLocked(ctx, input.RunID)
+	if err != nil {
+		return err
+	}
+	if run.Stopped {
+		return fmt.Errorf("%w：%s", ErrRunStopped, input.RunID)
+	}
+	step, exists := run.Steps[input.StepID]
+	if !exists {
+		return fmt.Errorf("%w：%s", ErrStepNotFound, input.StepID)
+	}
+	if step.Status != domain.StepStatusApproved {
+		return invalidf("步骤状态不允许开始执行：%s", step.Status)
+	}
+	if step.Executing != nil {
+		return invalidf("步骤重复开始执行：%s", input.StepID)
+	}
+	argv := append([]string(nil), input.Argv...)
+	if argv == nil {
+		argv = []string{}
+	}
+	payload := domain.StepExecuting{
+		RunID:      input.RunID,
+		StepID:     input.StepID,
+		Tool:       input.Tool,
+		Capability: input.Capability,
+		Target:     input.Target,
+		Argv:       argv,
+		StartedAt:  s.nowUTC(),
+	}
+	ev, err := makeEvent(domain.EventStepExecuting, payload)
+	if err != nil {
+		return err
+	}
+	saved, err := s.appendLocked(ctx, runStream(input.RunID), int64(len(events)), ev)
+	if err != nil {
+		return err
+	}
+	for _, stored := range saved {
+		if err := run.Apply(stored); err != nil {
+			return fmt.Errorf("应用步骤执行开始事件失败：%w", err)
+		}
+	}
+	return nil
+}
+
+// AppendOutputInput 是步骤执行输出分块事件的输入。
+type AppendOutputInput struct {
+	RunID  string
+	StepID string
+	Seq    int
+	Chunk  string
+}
+
+// AppendStepOutput 写入执行输出分块；运行已停止或分块超限时静默忽略。
+func (s *Service) AppendStepOutput(ctx context.Context, input AppendOutputInput) error {
+	if strings.TrimSpace(input.RunID) == "" || strings.TrimSpace(input.StepID) == "" {
+		return invalidf("运行标识和步骤标识不能为空")
+	}
+	if input.Seq < 0 {
+		return invalidf("输出分块序号不能为负数")
+	}
+	if input.Chunk == "" {
+		return invalidf("输出分块不能为空")
+	}
+	if utf8.RuneCountInString(input.Chunk) > maxOutputChunkRunes {
+		input.Chunk = string([]rune(input.Chunk)[:maxOutputChunkRunes])
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	run, events, err := s.loadRunLocked(ctx, input.RunID)
+	if err != nil {
+		return err
+	}
+	if run.Stopped {
+		return nil
+	}
+	step, exists := run.Steps[input.StepID]
+	if !exists {
+		return fmt.Errorf("%w：%s", ErrStepNotFound, input.StepID)
+	}
+	if step.Executing == nil {
+		return invalidf("步骤尚未开始执行，无法写入输出分块")
+	}
+	if len(step.Executing.OutputChunks) >= maxOutputChunksPerStep {
+		return nil
+	}
+	payload := domain.StepOutput{
+		RunID:  input.RunID,
+		StepID: input.StepID,
+		Seq:    input.Seq,
+		Chunk:  input.Chunk,
+		At:     s.nowUTC(),
+	}
+	ev, err := makeEvent(domain.EventStepOutput, payload)
+	if err != nil {
+		return err
+	}
+	saved, err := s.appendLocked(ctx, runStream(input.RunID), int64(len(events)), ev)
+	if err != nil {
+		return err
+	}
+	for _, stored := range saved {
+		if err := run.Apply(stored); err != nil {
+			return fmt.Errorf("应用步骤输出分块事件失败：%w", err)
+		}
+	}
+	return nil
+}
+
+// RecordPlannerFailureInput 是规划失败事件的输入。
+type RecordPlannerFailureInput struct {
+	RunID   string
+	ErrorZh string
+}
+
+// RecordPlannerFailure 写入规划子代理调用失败事件（供控制台展示；已停止的运行静默忽略）。
+func (s *Service) RecordPlannerFailure(ctx context.Context, input RecordPlannerFailureInput) error {
+	if strings.TrimSpace(input.RunID) == "" {
+		return invalidf("运行标识不能为空")
+	}
+	if input.ErrorZh == "" {
+		return invalidf("失败原因不能为空")
+	}
+	if utf8.RuneCountInString(input.ErrorZh) > 200 {
+		input.ErrorZh = string([]rune(input.ErrorZh)[:200])
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	run, events, err := s.loadRunLocked(ctx, input.RunID)
+	if err != nil {
+		return err
+	}
+	if run.Stopped {
+		return nil
+	}
+	payload := domain.PlannerFailed{RunID: input.RunID, ErrorZh: input.ErrorZh, At: s.nowUTC()}
+	ev, err := makeEvent(domain.EventPlannerFailed, payload)
+	if err != nil {
+		return err
+	}
+	saved, err := s.appendLocked(ctx, runStream(input.RunID), int64(len(events)), ev)
+	if err != nil {
+		return err
+	}
+	for _, stored := range saved {
+		if err := run.Apply(stored); err != nil {
+			return fmt.Errorf("应用规划失败事件失败：%w", err)
+		}
+	}
+	return nil
+}
+
+// RejectOrphanApprovedSteps 把崩溃重启后残留的「已批准未完成」步骤写入拒绝事件（fail-closed），
+// 返回处理的步骤数；仅处理未停止的运行。
+func (s *Service) RejectOrphanApprovedSteps(ctx context.Context) (int, error) {
+	ctx = context.WithoutCancel(ctx)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	streamIDs, err := s.store.StreamIDs(ctx, domain.StreamRunPrefix)
+	if err != nil {
+		return 0, fmt.Errorf("读取运行列表失败：%w", err)
+	}
+	rejected := 0
+	for _, streamID := range streamIDs {
+		events, err := s.store.Load(ctx, streamID)
+		if err != nil {
+			return rejected, fmt.Errorf("读取运行事件流失败：%w", err)
+		}
+		if len(events) == 0 {
+			continue
+		}
+		run, err := domain.HydrateRun(events)
+		if err != nil {
+			return rejected, fmt.Errorf("重建运行状态失败：%w", err)
+		}
+		if run.Stopped {
+			continue
+		}
+		version := int64(len(events))
+		for _, stepID := range run.StepOrder {
+			step := run.Steps[stepID]
+			if step == nil || step.Status != domain.StepStatusApproved {
+				continue
+			}
+			payload := domain.StepRejected{
+				RunID:      run.ID,
+				StepID:     stepID,
+				ProposalID: step.ProposalID,
+				ReasonCode: domain.ReasonEngineRestart,
+				ReasonZh:   "服务重启：未完成的执行已作废，请重新触发规划",
+				RejectedAt: s.nowUTC(),
+			}
+			ev, err := makeEvent(domain.EventStepRejected, payload)
+			if err != nil {
+				return rejected, err
+			}
+			saved, err := s.appendLocked(ctx, streamID, version, ev)
+			if err != nil {
+				return rejected, err
+			}
+			version += int64(len(saved))
+			for _, stored := range saved {
+				if err := run.Apply(stored); err != nil {
+					return rejected, fmt.Errorf("应用孤儿步骤拒绝事件失败：%w", err)
+				}
+			}
+			rejected++
+		}
+	}
+	return rejected, nil
+}
+
 func (s *Service) TriggerKillSwitch(ctx context.Context, runID string) (int, error) {
 	ctx = context.WithoutCancel(ctx)
 	s.mu.Lock()
@@ -1059,7 +1365,18 @@ func (s *Service) TriggerKillSwitch(ctx context.Context, runID string) (int, err
 		}
 		return 1, nil
 	}
-	s.globalKilled = true
+	// 全局 Kill switch：先持久化事件（重启后仍生效），再终止全部活跃运行
+	if !s.globalKilled {
+		payload := domain.SystemKillSwitch{EngagedAt: s.nowUTC()}
+		ev, err := makeEvent(domain.EventSystemKillSwitch, payload)
+		if err != nil {
+			return 0, err
+		}
+		if _, err := s.appendLocked(ctx, domain.StreamSystemPrefix+"kill_switch", 0, ev); err != nil {
+			return 0, err
+		}
+		s.globalKilled = true
+	}
 	s.rootCancel()
 	stopped, err := s.stopActiveLocked(ctx, domain.StopReasonKillSwitch)
 	if err != nil {

@@ -1,72 +1,86 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { api } from '../api'
 import { store } from '../store'
 import {
   actionLabel,
-  classificationMeta,
+  collectScanFindings,
   formatUTC,
   shortId
 } from '../format'
 import Icon from '../components/Icon.vue'
 import StatusBadge from '../components/StatusBadge.vue'
 
+const router = useRouter()
+
 const findings = ref([])
+const gaps = ref([])
 const loading = ref(true)
 const error = ref('')
-const refreshing = ref(false)
-const classFilter = ref('all')
-const runFilter = ref('')
+const runFilter = ref('all')
+const kindFilter = ref('all')
+const gapOpen = ref(false)
 let refreshTimer = null
 let loadSequence = 0
 
 const runs = computed(() => store.runs)
-const sorted = computed(() => {
-  const order = { missed: 0, noisy: 1 }
-  return [...findings.value].sort((a, b) => {
-    const classDelta = (order[a.classification] ?? 9) - (order[b.classification] ?? 9)
-    if (classDelta !== 0) {
-      return classDelta
-    }
-    if (a.run_id !== b.run_id) {
-      return a.run_id < b.run_id ? -1 : 1
-    }
-    return a.step_id < b.step_id ? -1 : 1
-  })
-})
 
-const runScoped = computed(() => {
-  if (!runFilter.value) {
-    return sorted.value
+// 真实扫描发现：聚合所有运行时间线里的执行结果
+async function load(silent = false) {
+  const sequence = ++loadSequence
+  if (!silent) {
+    loading.value = !findings.value.length
   }
-  return sorted.value.filter((item) => item.run_id === runFilter.value)
-})
-
-const counts = computed(() => {
-  const result = { all: runScoped.value.length, missed: 0, noisy: 0 }
-  for (const item of runScoped.value) {
-    if (item.classification === 'missed') {
-      result.missed += 1
-    } else if (item.classification === 'noisy') {
-      result.noisy += 1
+  try {
+    const [runsData, gapsData] = await Promise.all([
+      api.listRuns(),
+      api.findings()
+    ])
+    const allRuns = (runsData.runs || []).map((item) => item.run_id)
+    const timelines = await Promise.all(
+      allRuns.map((runId) => api.timeline(runId).catch(() => null))
+    )
+    if (sequence !== loadSequence) {
+      return
+    }
+    const collected = []
+    timelines.forEach((timeline, index) => {
+      if (!timeline || !timeline.events) {
+        return
+      }
+      for (const item of collectScanFindings(timeline.events)) {
+        collected.push({ ...item, run_id: allRuns[index] })
+      }
+    })
+    findings.value = collected
+    gaps.value = gapsData.findings || []
+    error.value = ''
+  } catch (loadError) {
+    if (sequence === loadSequence) {
+      error.value = loadError.message
+    }
+  } finally {
+    if (sequence === loadSequence) {
+      loading.value = false
     }
   }
-  return result
-})
+}
+
+const warnCount = computed(() => findings.value.filter((item) => item.kind === 'warn').length)
+const okCount = computed(() => findings.value.filter((item) => item.kind === 'ok').length)
+const infoCount = computed(() => findings.value.filter((item) => item.kind === 'info').length)
 
 const filtered = computed(() => {
-  if (classFilter.value === 'all') {
-    return runScoped.value
-  }
-  return runScoped.value.filter((item) => item.classification === classFilter.value)
-})
-
-const runOptions = computed(() => {
-  const known = new Set(runs.value.map((run) => run.run_id))
-  for (const item of findings.value) {
-    known.add(item.run_id)
-  }
-  return Array.from(known).sort()
+  return findings.value.filter((item) => {
+    if (runFilter.value !== 'all' && item.run_id !== runFilter.value) {
+      return false
+    }
+    if (kindFilter.value !== 'all' && item.kind !== kindFilter.value) {
+      return false
+    }
+    return true
+  })
 })
 
 const runMeta = computed(() => {
@@ -77,63 +91,27 @@ const runMeta = computed(() => {
   return map
 })
 
-async function load(silent = false) {
-  const sequence = ++loadSequence
-  if (!silent) {
-    loading.value = true
-  } else {
-    refreshing.value = true
+function openFinding(item) {
+  router.push({
+    path: `/runs/${encodeURIComponent(item.run_id)}`,
+    query: { step: item.step_id }
+  })
+}
+
+function kindTag(kind) {
+  if (kind === 'warn') {
+    return { label: '风险', tone: 'danger' }
   }
-  try {
-    const data = await api.findings()
-    if (sequence !== loadSequence) {
-      return
-    }
-    findings.value = data.findings || []
-    error.value = ''
-  } catch (loadError) {
-    if (sequence === loadSequence) {
-      if (silent) {
-        store.pushToast(loadError.message, 'danger')
-      } else {
-        error.value = loadError.message
-      }
-    }
-  } finally {
-    if (sequence === loadSequence) {
-      loading.value = false
-      refreshing.value = false
-    }
+  if (kind === 'ok') {
+    return { label: '发现', tone: 'done' }
   }
+  return { label: '结论', tone: 'neutral' }
 }
 
 function scheduleRefresh() {
   window.clearTimeout(refreshTimer)
-  refreshTimer = window.setTimeout(() => {
-    load(true)
-    store.refreshRuns()
-  }, 320)
+  refreshTimer = window.setTimeout(() => load(true), 400)
 }
-
-function runLabel(runId) {
-  const meta = runMeta.value.get(runId)
-  if (meta && meta.status === 'stopped') {
-    return '已终止'
-  }
-  if (meta) {
-    return '进行中'
-  }
-  return '未加载'
-}
-
-onMounted(() => {
-  load()
-  store.refreshRuns()
-})
-
-onBeforeUnmount(() => {
-  window.clearTimeout(refreshTimer)
-})
 
 watch(
   () => store.eventTick,
@@ -141,175 +119,106 @@ watch(
     scheduleRefresh()
   }
 )
+
+onMounted(() => {
+  load()
+})
+
+onBeforeUnmount(() => {
+  window.clearTimeout(refreshTimer)
+})
 </script>
 
 <template>
   <main class="page">
-    <div class="page-head">
-      <div>
-        <div class="page-head__kicker">检测缺口</div>
-        <h1 class="page-head__title">漏检与告警噪声</h1>
-        <p class="page-head__desc">
-          这里只展示未被“恰好一条关联警报”覆盖的步骤：0 条警报为漏检（missed），2 条及以上为告警噪声（noisy）。
-          已检出（detected）步骤不在此列，请前往遥测覆盖页查看完整统计。关联窗口为步骤完成时间起的闭区间。
-        </p>
+    <div class="action-bar">
+      <div class="action-bar__intro">
+        <h1 class="action-bar__title">发现</h1>
+        <p class="action-bar__sub">所有授权运行的真实扫描结论汇总：风险（红）与发现（绿）来自工具输出解析，点击任意一条直达对应步骤。</p>
       </div>
-      <div class="page-head__actions">
-        <RouterLink class="btn btn--ghost btn--sm" to="/">
-          <Icon name="arrowLeft" :size="14" /> 返回总览
-        </RouterLink>
-        <RouterLink class="btn btn--ghost btn--sm" to="/coverage">
-          <Icon name="coverage" :size="14" /> 遥测覆盖
-        </RouterLink>
+      <div class="action-bar__side">
+        <span class="action-bar__stat">风险 <strong class="danger-text">{{ warnCount }}</strong> · 发现 <strong>{{ okCount }}</strong> · 结论 <strong>{{ infoCount }}</strong></span>
       </div>
     </div>
 
-    <div class="toolbar">
-      <div class="toolbar__group">
-        <div class="filter-tabs" role="tablist" aria-label="按分类筛选">
-          <button
-            class="filter-tab"
-            :class="{ 'filter-tab--active': classFilter === 'all' }"
-            type="button"
-            role="tab"
-            :aria-selected="classFilter === 'all'"
-            @click="classFilter = 'all'"
-          >
-            全部缺口 <span class="filter-tab__count">{{ counts.all }}</span>
-          </button>
-          <button
-            class="filter-tab"
-            :class="{ 'filter-tab--active': classFilter === 'missed' }"
-            type="button"
-            role="tab"
-            :aria-selected="classFilter === 'missed'"
-            @click="classFilter = 'missed'"
-          >
-            <span class="count-chip__dot dot-missed"></span> 漏检 missed <span class="filter-tab__count">{{ counts.missed }}</span>
-          </button>
-          <button
-            class="filter-tab"
-            :class="{ 'filter-tab--active': classFilter === 'noisy' }"
-            type="button"
-            role="tab"
-            :aria-selected="classFilter === 'noisy'"
-            @click="classFilter = 'noisy'"
-          >
-            <span class="count-chip__dot dot-noisy"></span> 告警噪声 noisy <span class="filter-tab__count">{{ counts.noisy }}</span>
-          </button>
-        </div>
-      </div>
-      <div class="toolbar__group">
-        <label class="sr-only" for="findings-run-filter">按运行筛选</label>
-        <select id="findings-run-filter" v-model="runFilter" class="select" style="min-width: 220px">
-          <option value="">全部运行</option>
-          <option v-for="id in runOptions" :key="id" :value="id">
-            {{ shortId(id, 22) }}（{{ runLabel(id) }}）
-          </option>
-        </select>
-        <button class="btn btn--ghost btn--sm" type="button" :disabled="refreshing" @click="load(true)">
-          <span v-if="refreshing" class="spinner"></span>
-          <Icon v-else name="refresh" :size="14" />
-          刷新
-        </button>
-      </div>
+    <div v-if="error" class="form-error" role="alert" style="margin-bottom: 16px">
+      <Icon name="alert" :size="16" />
+      <span>{{ error }}</span>
     </div>
 
-    <div v-if="loading" class="findings-grid">
-      <div v-for="index in 4" :key="index" class="skeleton" style="height: 188px"></div>
+    <div class="filter-row" style="margin-bottom: 16px">
+      <div class="filter-tabs" role="tablist" aria-label="按严重程度筛选">
+        <button class="filter-tab" :class="{ 'filter-tab--active': kindFilter === 'all' }" type="button" @click="kindFilter = 'all'">全部 {{ findings.length }}</button>
+        <button class="filter-tab" :class="{ 'filter-tab--active': kindFilter === 'warn' }" type="button" @click="kindFilter = 'warn'">风险 {{ warnCount }}</button>
+        <button class="filter-tab" :class="{ 'filter-tab--active': kindFilter === 'ok' }" type="button" @click="kindFilter = 'ok'">发现 {{ okCount }}</button>
+        <button class="filter-tab" :class="{ 'filter-tab--active': kindFilter === 'info' }" type="button" @click="kindFilter = 'info'">结论 {{ infoCount }}</button>
+      </div>
+      <select v-model="runFilter" class="input input--mono" style="width: auto; min-width: 200px" aria-label="按运行筛选">
+        <option value="all">全部运行</option>
+        <option v-for="run in runs" :key="run.run_id" :value="run.run_id">{{ run.engagement_id }} · {{ shortId(run.run_id, 14) }}</option>
+      </select>
     </div>
 
-    <section v-else-if="error" class="panel">
-      <div class="empty">
-        <div class="empty__icon"><Icon name="alert" :size="22" /></div>
-        <div class="empty__title">无法加载检测缺口</div>
-        <div class="empty__desc">{{ error }}</div>
-        <div class="mt-4">
-          <button class="btn btn--primary btn--sm" type="button" @click="load()">重新加载</button>
-        </div>
-      </div>
-    </section>
+    <div v-if="loading" class="section-stack">
+      <div class="skeleton" style="height: 72px"></div>
+      <div class="skeleton" style="height: 72px"></div>
+      <div class="skeleton" style="height: 72px"></div>
+    </div>
 
-    <section v-else-if="filtered.length === 0" class="panel">
+    <div v-else-if="filtered.length === 0" class="panel">
       <div class="empty">
         <div class="empty__icon"><Icon name="shieldCheck" :size="22" /></div>
-        <div class="empty__title">{{ counts.all === 0 ? '当前没有检测缺口' : '当前筛选条件下没有缺口' }}</div>
+        <div class="empty__title">{{ findings.length === 0 ? '还没有扫描发现' : '当前筛选条件下没有发现' }}</div>
         <div class="empty__desc">
-          {{
-            counts.all === 0
-              ? '完成步骤并导入遥测警报后，0 条关联警报（漏检）或 2 条及以上关联警报（告警噪声）的步骤会出现在这里。'
-              : '可以切换分类标签或清空运行筛选以查看其他缺口。'
-          }}
-        </div>
-        <div class="mt-4">
-          <RouterLink class="btn btn--ghost btn--sm" to="/">
-            返回总览并导入遥测
-          </RouterLink>
+          {{ findings.length === 0 ? '创建授权运行并完成扫描后，这里会汇总所有风险与发现（如开放端口、SQL 注入点、CVE 命中）。' : '切换筛选条件，或查看全部发现。' }}
         </div>
       </div>
-    </section>
+    </div>
 
-    <div v-else class="findings-grid">
-      <article
-        v-for="finding in filtered"
-        :key="`${finding.run_id}:${finding.step_id}`"
+    <div v-else class="finding-list">
+      <button
+        v-for="(item, index) in filtered"
+        :key="`${item.run_id}-${item.step_id}-${index}`"
         class="finding-card"
-        :class="`finding-card--${finding.classification}`"
+        type="button"
+        @click="openFinding(item)"
       >
-        <div class="finding-card__head">
-          <div class="finding-card__title">
-            <StatusBadge
-              :label="classificationMeta(finding.classification).label"
-              :tone="classificationMeta(finding.classification).tone"
-            />
-            <span>{{ actionLabel(finding.action) }}</span>
-            <span class="step-card__action-code">{{ finding.action }}</span>
-          </div>
-          <RouterLink class="inline-link mono small" :to="`/runs/${finding.run_id}?step=${finding.step_id}`">
-            步骤 {{ shortId(finding.step_id, 16) }}
-          </RouterLink>
-        </div>
-
-        <div class="finding-card__target">{{ finding.target }}</div>
-
-        <div class="finding-card__note">
-          <strong>{{ finding.note_zh || classificationMeta(finding.classification).label }}</strong>
-          <div style="margin-top: 5px">
-            <template v-if="finding.alert_ids && finding.alert_ids.length">
-              关联警报（{{ finding.alert_ids.length }} 条）：
-              <span
-                v-for="alertId in finding.alert_ids"
-                :key="alertId"
-                class="chip"
-                :class="finding.classification === 'noisy' ? 'chip--noisy' : 'chip--missed'"
-                style="margin: 3px 4px 0 0"
-              >{{ alertId }}</span>
-            </template>
-            <template v-else>
-              无关联警报：步骤完成后的关联窗口内没有匹配到任何遥测警报。
-            </template>
+        <div class="finding-card__tag" :class="`finding-card__tag--${item.kind}`">{{ kindTag(item.kind).label }}</div>
+        <div class="finding-card__body">
+          <div class="finding-card__text">{{ item.text }}</div>
+          <div class="finding-card__meta">
+            <span class="mono finding-card__target">{{ item.target }}</span>
+            <span>{{ actionLabel(item.action) }}</span>
+            <span v-if="item.tool" class="mono">{{ item.tool }}</span>
+            <span class="small muted">运行 {{ shortId(item.run_id, 14) }} · {{ formatUTC(item.at) }}</span>
           </div>
         </div>
+        <Icon name="arrowRight" :size="15" class="finding-card__arrow" />
+      </button>
+    </div>
 
-        <div v-if="finding.rationale" class="finding-card__rationale">
-          <span class="muted">提案理由：</span>{{ finding.rationale }}
-        </div>
-
-        <div class="finding-card__foot">
-          <div>
-            <div>关联窗口（闭区间）：{{ formatUTC(finding.window && finding.window.start) }} 至 {{ formatUTC(finding.window && finding.window.end) }}</div>
-            <div style="margin-top: 3px">
-              运行 <RouterLink class="inline-link mono" :to="`/runs/${finding.run_id}`">{{ shortId(finding.run_id, 22) }}</RouterLink>
-              · {{ runLabel(finding.run_id) }} · 关联于 {{ formatUTC(finding.correlated_at) }}
+    <details class="section-details" style="margin-top: 22px" :open="gapOpen" @toggle="gapOpen = $event.target.open">
+      <summary>
+        <Icon name="target" :size="15" />
+        检测覆盖缺口
+        <span class="section-details__hint">漏检与告警噪声（遥测关联分析，与扫描发现互补）</span>
+      </summary>
+      <div class="panel panel--viz" style="margin-top: 14px">
+        <div class="panel__body">
+          <div v-if="gaps.length === 0" class="empty" style="padding: 14px 6px">
+            <div class="empty__desc">暂无检测覆盖缺口。</div>
+          </div>
+          <div v-else class="gap-list">
+            <div v-for="gap in gaps" :key="`${gap.run_id}:${gap.step_id}`" class="gap-item" style="cursor: pointer" @click="router.push({ path: `/runs/${encodeURIComponent(gap.run_id)}`, query: { step: gap.step_id } })">
+              <div class="gap-item__top">
+                <span class="gap-item__target">{{ gap.target }}</span>
+                <StatusBadge :label="gap.classification === 'missed' ? '漏检' : '告警噪声'" :tone="gap.classification === 'missed' ? 'missed' : 'noisy'" />
+              </div>
+              <div class="gap-item__note">{{ gap.note_zh }}</div>
             </div>
           </div>
-          <div class="finding-card__links">
-            <RouterLink class="btn btn--ghost btn--sm" :to="`/runs/${finding.run_id}?step=${finding.step_id}`">
-              <Icon name="eye" :size="13" /> 查看步骤
-            </RouterLink>
-          </div>
         </div>
-      </article>
-    </div>
+      </div>
+    </details>
   </main>
 </template>

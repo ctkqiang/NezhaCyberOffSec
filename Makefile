@@ -8,13 +8,16 @@ NPM      ?= npm
 # cmd/ 与 internal/ 下的全部 Go 源文件（含 buf 生成的 pb 代码），作为构建依赖
 GO_SOURCES := $(shell find cmd internal -name '*.go' -type f)
 
+# web/dist 内嵌产物（go:embed），变更后必须触发二进制重建
+WEB_DIST := $(shell find web/dist -type f 2>/dev/null)
+
 .PHONY: all build engine replay web web-dev proto test vet fmt tidy run run-replay clean help
 
 all: build ## 构建全部（别名）
 
 build: $(BIN_DIR)/engine $(BIN_DIR)/replay ## 构建 engine 与 replay 两个二进制到 bin/
 
-$(BIN_DIR)/engine: $(GO_SOURCES) go.mod go.sum
+$(BIN_DIR)/engine: $(GO_SOURCES) $(WEB_DIST) go.mod go.sum
 	@mkdir -p $(BIN_DIR)
 	$(GO) build -o $@ ./cmd/engine
 

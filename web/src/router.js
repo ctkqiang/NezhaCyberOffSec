@@ -8,8 +8,8 @@ import Control from './views/Control.vue'
 const routes = [
   { path: '/', name: 'dashboard', component: Dashboard, meta: { title: '总览', kicker: '指挥台' } },
   { path: '/runs/:id', name: 'run-detail', component: RunDetail, meta: { title: '运行详情', kicker: '运行' } },
-  { path: '/findings', name: 'findings', component: Findings, meta: { title: '检测缺口', kicker: '发现' } },
-  { path: '/coverage', name: 'coverage', component: Coverage, meta: { title: '遥测覆盖', kicker: '覆盖' } },
+  { path: '/findings', name: 'findings', component: Findings, meta: { title: '发现', kicker: '扫描结果' } },
+  { path: '/coverage', name: 'coverage', component: Coverage, meta: { title: '覆盖统计', kicker: '覆盖' } },
   { path: '/control', name: 'control', component: Control, meta: { title: '终止控制', kicker: '控制' } },
   { path: '/:pathMatch(.*)*', redirect: '/' }
 ]

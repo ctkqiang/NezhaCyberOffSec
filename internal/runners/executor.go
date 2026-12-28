@@ -19,7 +19,7 @@ type Receipt struct {
 	// 以下字段仅真实执行器写入（Simulated=false）。
 	Tool            string `json:"tool,omitempty"`             // 实际执行的工具规范名
 	Capability      string `json:"capability,omitempty"`       // 步骤能力
-	ExitCode        int    `json:"exit_code,omitempty"`        // 工具退出码（未启动为 -1）
+	ExitCode        int    `json:"exit_code"`                  // 工具退出码（未启动为 -1）
 	ArtifactPath    string `json:"artifact_path,omitempty"`    // 输出落盘路径
 	OutputHash      string `json:"output_hash,omitempty"`      // 输出 SHA-256（十六进制）
 	OutputBytes     int64  `json:"output_bytes,omitempty"`     // 输出字节数
