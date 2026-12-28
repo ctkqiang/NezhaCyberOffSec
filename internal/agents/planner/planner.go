@@ -19,7 +19,8 @@ const systemPrompt = `你是哪吒网络安全红队的规划子代理。你的�
 3. 禁止脚本、命令、原始请求体、请求头、攻击载荷或任何漏洞利用内容；步骤本身只做检测，不利用。
 4. target 只能是运行摘要授权范围中的域名或 IP 字面量，不得包含协议、路径、端口或通配符。
 5. 首次规划提出 1 至 3 条提案，且应优先覆盖互补的攻击面（端口扫描、Web 指纹、CVE 检测、目录枚举等），避免只提单一类型；若摘要包含 retest（修订提示），只提出 1 条修订提案，且 action 必须与失败步骤不同。
-6. 只输出 JSON 对象，不要输出解释文字或 Markdown。`
+6. 依据摘要中的 recent、attempted、gaps 证据自适应：receipt_status 非 ok 或 receipt_error 非空时更换动作；correlation_classification 为 missed/noisy 或 gaps 非空时，优先针对缺口目标提出不同 action 的补充验证；避免重复 attempted 中已有的 action 与 target 组合（retest 修订除外）。
+7. 只输出 JSON 对象，不要输出解释文字或 Markdown。`
 
 // ActionCatalog 是动作名到中文说明的目录（规划提示词引用）。
 var ActionCatalog = map[string]string{
@@ -61,37 +62,63 @@ var ActionCatalog = map[string]string{
 var DefaultActions = []string{toolbox.CapHTTPBaseline, toolbox.CapDNSBaseline, toolbox.CapTLSBaseline}
 
 type RecentStep struct {
-	StepID        string `json:"step_id"`
-	Action        string `json:"action"`
-	Target        string `json:"target"`
-	Outcome       string `json:"outcome"`
-	ReasonCode    string `json:"reason_code,omitempty"`
-	ReasonZh      string `json:"reason_zh,omitempty"`
-	ReceiptStatus string `json:"receipt_status,omitempty"`
+	StepID                    string `json:"step_id"`
+	Action                    string `json:"action"`
+	Target                    string `json:"target"`
+	Outcome                   string `json:"outcome"`
+	ReasonCode                string `json:"reason_code,omitempty"`
+	ReasonZh                  string `json:"reason_zh,omitempty"`
+	ReceiptStatus             string `json:"receipt_status,omitempty"`
+	ReceiptError              string `json:"receipt_error,omitempty"`
+	Tool                      string `json:"tool,omitempty"`
+	CorrelationClassification string `json:"correlation_classification,omitempty"`
+	AlertCount                int    `json:"alert_count,omitempty"`
 }
 
 type RetestHint struct {
-	StepID        string `json:"step_id"`
-	Action        string `json:"action"`
-	Target        string `json:"target"`
-	ReasonCode    string `json:"reason_code,omitempty"`
-	ReasonZh      string `json:"reason_zh,omitempty"`
-	ReceiptStatus string `json:"receipt_status,omitempty"`
+	StepID                    string `json:"step_id"`
+	Action                    string `json:"action"`
+	Target                    string `json:"target"`
+	ReasonCode                string `json:"reason_code,omitempty"`
+	ReasonZh                  string `json:"reason_zh,omitempty"`
+	ReceiptStatus             string `json:"receipt_status,omitempty"`
+	ReceiptError              string `json:"receipt_error,omitempty"`
+	Tool                      string `json:"tool,omitempty"`
+	CorrelationClassification string `json:"correlation_classification,omitempty"`
+	AlertCount                int    `json:"alert_count,omitempty"`
+}
+
+type AttemptedStep struct {
+	Action                    string `json:"action"`
+	Target                    string `json:"target"`
+	Outcome                   string `json:"outcome,omitempty"`
+	ReceiptStatus             string `json:"receipt_status,omitempty"`
+	CorrelationClassification string `json:"correlation_classification,omitempty"`
+}
+
+type GapHint struct {
+	StepID         string `json:"step_id"`
+	Action         string `json:"action"`
+	Target         string `json:"target"`
+	Classification string `json:"classification"`
+	AlertCount     int    `json:"alert_count"`
 }
 
 type PlanInput struct {
-	RunID          string       `json:"run_id"`
-	EngagementID   string       `json:"engagement_id"`
-	Allowlist      []string     `json:"allowlist"`
-	WindowStart    string       `json:"window_start"`
-	WindowEnd      string       `json:"window_end"`
-	MaxSteps       int          `json:"max_steps"`
-	ApprovedSteps  int          `json:"approved_steps"`
-	RemainingSteps int          `json:"remaining_steps"`
-	Recent         []RecentStep `json:"recent"`
-	Retest         *RetestHint  `json:"retest,omitempty"`
+	RunID          string          `json:"run_id"`
+	EngagementID   string          `json:"engagement_id"`
+	Allowlist      []string        `json:"allowlist"`
+	WindowStart    string          `json:"window_start"`
+	WindowEnd      string          `json:"window_end"`
+	MaxSteps       int             `json:"max_steps"`
+	ApprovedSteps  int             `json:"approved_steps"`
+	RemainingSteps int             `json:"remaining_steps"`
+	Recent         []RecentStep    `json:"recent"`
+	Retest         *RetestHint     `json:"retest,omitempty"`
+	Attempted      []AttemptedStep `json:"attempted"`
+	Gaps           []GapHint       `json:"gaps"`
 
-	// AvailableActions 是本次规划可用的动作目录（未提供时使用 DefaultActions）。
+	// AvailableActions 是本次规划可用的动作目录；nil 表示使用默认基线动作，空切片表示当前无可用动作。
 	AvailableActions []string `json:"available_actions"`
 }
 
@@ -115,8 +142,7 @@ type planResponseJSON struct {
 }
 
 type Planner struct {
-	provider  llm.Provider
-	validator *llm.Validator
+	provider llm.Provider
 }
 
 // outputSchemaFor 按可用动作构造输出校验 Schema（枚举动态生成）。
@@ -169,7 +195,7 @@ func outputSchemaFor(actions []string) *llm.Schema {
 }
 
 func New(provider llm.Provider) *Planner {
-	return &Planner{provider: provider, validator: &llm.Validator{Root: outputSchemaFor(nil)}}
+	return &Planner{provider: provider}
 }
 
 // catalogMessage 生成可用动作目录说明。
@@ -196,10 +222,19 @@ func (p *Planner) Draft(ctx context.Context, input PlanInput) ([]Suggestion, err
 	if input.Recent == nil {
 		input.Recent = []RecentStep{}
 	}
-	if len(input.AvailableActions) == 0 {
-		input.AvailableActions = DefaultActions
+	if input.Attempted == nil {
+		input.Attempted = []AttemptedStep{}
 	}
-	p.validator.Root = outputSchemaFor(input.AvailableActions)
+	if input.Gaps == nil {
+		input.Gaps = []GapHint{}
+	}
+	if input.AvailableActions == nil {
+		input.AvailableActions = append([]string(nil), DefaultActions...)
+	}
+	if len(input.AvailableActions) == 0 {
+		return nil, errors.New("当前没有可用动作：请安装工具或在配置中启用 executor.auto_provision")
+	}
+	validator := &llm.Validator{Root: outputSchemaFor(input.AvailableActions)}
 	userPayload, err := json.Marshal(input)
 	if err != nil {
 		return nil, fmt.Errorf("序列化规划输入失败：%w", err)
@@ -213,7 +248,7 @@ func (p *Planner) Draft(ctx context.Context, input PlanInput) ([]Suggestion, err
 	if err != nil {
 		return nil, fmt.Errorf("规划器调用模型失败：%w", err)
 	}
-	if err := p.validator.Validate(resp.Content); err != nil {
+	if err := validator.Validate(resp.Content); err != nil {
 		return nil, fmt.Errorf("规划器输出无效：%w", err)
 	}
 	var parsed planResponseJSON

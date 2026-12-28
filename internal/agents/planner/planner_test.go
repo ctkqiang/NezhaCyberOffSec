@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"sync"
@@ -401,6 +402,152 @@ func TestDraftProviderErrorIsWrapped(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "规划器调用模型失败：上游网关不可用") {
 		t.Fatalf("错误信息应带中文前缀：%v", err)
+	}
+}
+
+func TestDraftAdaptiveEvidencePayload(t *testing.T) {
+	provider := staticProvider(planContent(t, makeProposal("tls_baseline", "example.com", "针对检测缺口改用 TLS 补充验证", "握手结果")))
+	p := New(provider)
+	input := baseInput()
+	input.Recent = []RecentStep{{
+		StepID:                    "step-1",
+		Action:                    "http_baseline",
+		Target:                    "example.com",
+		Outcome:                   "completed",
+		ReceiptStatus:             "failed",
+		ReceiptError:              "连接被拒绝",
+		Tool:                      "curl",
+		CorrelationClassification: "noisy",
+		AlertCount:                3,
+	}}
+	input.Retest = &RetestHint{
+		StepID:                    "step-1",
+		Action:                    "http_baseline",
+		Target:                    "example.com",
+		ReceiptStatus:             "failed",
+		ReceiptError:              "连接被拒绝",
+		Tool:                      "curl",
+		CorrelationClassification: "noisy",
+		AlertCount:                3,
+	}
+	input.Attempted = []AttemptedStep{{
+		Action:                    "http_baseline",
+		Target:                    "example.com",
+		Outcome:                   "completed",
+		ReceiptStatus:             "failed",
+		CorrelationClassification: "noisy",
+	}}
+	input.Gaps = []GapHint{{
+		StepID:         "step-1",
+		Action:         "http_baseline",
+		Target:         "example.com",
+		Classification: "noisy",
+		AlertCount:     3,
+	}}
+	if _, err := p.Draft(context.Background(), input); err != nil {
+		t.Fatalf("规划失败：%v", err)
+	}
+	req := provider.lastRequest(t)
+	for _, keyword := range []string{"recent", "attempted", "gaps", "correlation_classification", "receipt_error"} {
+		if !strings.Contains(req.System, keyword) {
+			t.Fatalf("系统提示应包含自适应证据关键词 %q：%s", keyword, req.System)
+		}
+	}
+	jsonPart := strings.SplitN(req.User, "规划输入摘要：\n", 2)
+	if len(jsonPart) != 2 {
+		t.Fatalf("用户消息缺少规划输入摘要分隔：%s", req.User)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(jsonPart[1]), &payload); err != nil {
+		t.Fatalf("用户消息摘要应为合法 JSON：%v", err)
+	}
+	recent := payload["recent"].([]any)[0].(map[string]any)
+	if recent["receipt_error"] != "连接被拒绝" || recent["tool"] != "curl" || recent["correlation_classification"] != "noisy" || recent["alert_count"] != float64(3) {
+		t.Fatalf("近期步骤证据字段错误：%v", recent)
+	}
+	retest := payload["retest"].(map[string]any)
+	if retest["receipt_error"] != "连接被拒绝" || retest["tool"] != "curl" || retest["correlation_classification"] != "noisy" || retest["alert_count"] != float64(3) {
+		t.Fatalf("复测提示证据字段错误：%v", retest)
+	}
+	attempted := payload["attempted"].([]any)
+	if len(attempted) != 1 {
+		t.Fatalf("attempted 应包含 1 条记录：%#v", attempted)
+	}
+	attemptedItem := attempted[0].(map[string]any)
+	if attemptedItem["action"] != "http_baseline" || attemptedItem["target"] != "example.com" || attemptedItem["correlation_classification"] != "noisy" || attemptedItem["receipt_status"] != "failed" {
+		t.Fatalf("attempted 字段错误：%v", attemptedItem)
+	}
+	gaps := payload["gaps"].([]any)
+	if len(gaps) != 1 {
+		t.Fatalf("gaps 应包含 1 条记录：%#v", gaps)
+	}
+	gap := gaps[0].(map[string]any)
+	if gap["step_id"] != "step-1" || gap["action"] != "http_baseline" || gap["classification"] != "noisy" || gap["alert_count"] != float64(3) {
+		t.Fatalf("gaps 字段错误：%v", gap)
+	}
+}
+
+func TestDraftEmptyAvailableActionsRejected(t *testing.T) {
+	provider := staticProvider(planContent(t, makeProposal("http_baseline", "example.com", "核验")))
+	input := baseInput()
+	input.AvailableActions = []string{}
+	_, err := New(provider).Draft(context.Background(), input)
+	if err == nil || !strings.Contains(err.Error(), "当前没有可用动作") {
+		t.Fatalf("空动作目录应返回中文错误：%v", err)
+	}
+	if len(provider.requests) != 0 {
+		t.Fatalf("空动作目录不应调用模型：%d", len(provider.requests))
+	}
+}
+
+func TestDraftAvailableActionsRestrictSchema(t *testing.T) {
+	provider := staticProvider(planContent(t, makeProposal("http_baseline", "example.com", "核验")))
+	input := baseInput()
+	input.AvailableActions = []string{"dns_baseline"}
+	_, err := New(provider).Draft(context.Background(), input)
+	if err == nil || !strings.Contains(err.Error(), "规划器输出无效") || !strings.Contains(err.Error(), "枚举值无效") {
+		t.Fatalf("动作目录外的枚举应被严格 Schema 拒绝：%v", err)
+	}
+}
+
+func TestDraftConcurrentAvailableActionsSchemas(t *testing.T) {
+	provider := &fakeProvider{respond: func(ctx context.Context, req llm.Request) (llm.Response, error) {
+		action := "http_baseline"
+		if strings.Contains(req.User, "- dns_baseline：") {
+			action = "dns_baseline"
+		}
+		return llm.Response{Content: planContent(t, makeProposal(action, "example.com", "并发规划核验"))}, nil
+	}}
+	p := New(provider)
+	var wg sync.WaitGroup
+	errCh := make(chan error, 64)
+	for i := 0; i < 16; i++ {
+		action := "http_baseline"
+		if i%2 == 1 {
+			action = "dns_baseline"
+		}
+		wg.Add(1)
+		go func(action string) {
+			defer wg.Done()
+			for j := 0; j < 5; j++ {
+				input := baseInput()
+				input.AvailableActions = []string{action}
+				suggestions, err := p.Draft(context.Background(), input)
+				if err != nil {
+					errCh <- fmt.Errorf("并发规划失败（%s）：%w", action, err)
+					return
+				}
+				if len(suggestions) != 1 || suggestions[0].Action != action {
+					errCh <- fmt.Errorf("并发规划动作错误（%s）：%+v", action, suggestions)
+					return
+				}
+			}
+		}(action)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
 	}
 }
 
