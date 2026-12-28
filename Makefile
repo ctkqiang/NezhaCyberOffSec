@@ -1,5 +1,5 @@
 # NezhaOffSec 构建入口
-# 常用: make build | make test | make run | make web | make proto | make help
+# 常用: make build | make test | make run | make stop | make web | make proto | make help
 
 BIN_DIR  ?= bin
 GO       ?= go
@@ -11,7 +11,7 @@ GO_SOURCES := $(shell find cmd internal -name '*.go' -type f)
 # web/dist 内嵌产物（go:embed），变更后必须触发二进制重建
 WEB_DIST := $(shell find web/dist -type f 2>/dev/null)
 
-.PHONY: all build engine replay web web-dev proto test vet fmt tidy run run-replay clean help
+.PHONY: all build engine replay web web-dev proto test vet fmt tidy run run-replay stop clean help
 
 all: build ## 构建全部（别名）
 
@@ -53,8 +53,45 @@ fmt: ## 格式化 Go 源码
 tidy: ## 整理 go.mod / go.sum
 	$(GO) mod tidy
 
-run: $(BIN_DIR)/engine ## 运行 engine serve（追加参数用 ARGS，如 make run ARGS="--config config.yaml"）
+run: $(BIN_DIR)/engine ## 启动控制台：自动检查环境变量、补全本地密钥、显示访问地址（追加参数用 ARGS，如 make run ARGS="--config config.yaml"）
+	@cfg="config.yaml"; next=0; \
+	for arg in $(ARGS); do \
+		case "$$arg" in \
+			--config=*) cfg="$${arg#--config=}" ;; \
+			--config) next=1 ;; \
+			*) if [ "$$next" = 1 ]; then cfg="$$arg"; next=0; fi ;; \
+		esac; \
+	done; \
+	missing=""; \
+	[ -n "$$DEEPSEEK_API_KEY" ] || missing="$$missing DEEPSEEK_API_KEY"; \
+	[ -n "$$DEEPSEEK_MODEL" ] || missing="$$missing DEEPSEEK_MODEL"; \
+	if [ -n "$$missing" ]; then \
+		echo "✗ 缺少必需环境变量:$$missing"; \
+		echo "  请先设置（可写入 ~/.zshrc）："; \
+		echo "  export DEEPSEEK_API_KEY=sk-你的密钥"; \
+		echo "  export DEEPSEEK_MODEL=deepseek-chat"; \
+		exit 1; \
+	fi; \
+	if [ -z "$$BAS_HMAC_SECRET" ]; then \
+		export BAS_HMAC_SECRET=$$(openssl rand -hex 32 2>/dev/null || python3 -c 'import secrets;print(secrets.token_hex(32))'); \
+		echo "ℹ 已为本会话生成随机 BAS_HMAC_SECRET（归因签名密钥，仅存进程内存）"; \
+	fi; \
+	addr=$$(grep -E '^[[:space:]]*http:' "$$cfg" 2>/dev/null | head -1 | sed 's/.*http:[[:space:]]*//; s/[[:space:]]*$$//'); \
+	[ -n "$$addr" ] || addr="127.0.0.1:8080"; \
+	echo "控制台地址：http://$$addr"; \
 	./$(BIN_DIR)/engine serve $(ARGS)
+
+stop: ## 优雅停止运行中的控制台（SIGTERM；端口取自 config.yaml 的 server.http）
+	@addr=$$(grep -E '^[[:space:]]*http:' config.yaml 2>/dev/null | head -1 | sed 's/.*http:[[:space:]]*//; s/[[:space:]]*$$//'); \
+	[ -n "$$addr" ] || addr="127.0.0.1:8080"; \
+	port=$${addr##*:}; \
+	pid=$$(lsof -ti tcp:$${port} 2>/dev/null); \
+	if [ -n "$$pid" ]; then \
+		echo "正在停止控制台（端口 $${port}，PID $${pid}）…"; \
+		kill -TERM $${pid}; \
+	else \
+		echo "没有发现运行中的控制台（端口 $${port}）"; \
+	fi
 
 run-replay: $(BIN_DIR)/replay ## 运行 replay（追加参数用 ARGS，如 make run-replay ARGS="--compare http://127.0.0.1:8080 run-1"）
 	./$(BIN_DIR)/replay $(ARGS)

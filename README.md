@@ -75,6 +75,13 @@ export BAS_HMAC_SECRET="本地随机会话密钥"
 go run ./cmd/engine serve
 ```
 
+或使用 Make 一键启动（自动检查环境变量、自动补全本地归因密钥、显示控制台地址；`bin/engine` 过期时自动重建，前端改动也会触发重建）：
+
+```bash
+make run            # 启动控制台
+make stop           # 优雅停止（SIGTERM，端口取自 config.yaml 的 server.http）
+```
+
 启动成功后会输出中文启动信息与控制台地址（默认 `http://127.0.0.1:8080`），gRPC 核心服务默认监听 `127.0.0.1:9090`，事件默认持久化到 SQLite 文件 `data/bas.db`。收到 `SIGINT`/`SIGTERM` 时，服务会先终止活跃运行并写入 `run.stopped(shutdown)` 事件、结束 SSE 长连接，然后安全退出。
 
 ### 3. 使用 CLI 驱动全链路
